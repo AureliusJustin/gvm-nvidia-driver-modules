@@ -3,59 +3,74 @@
 This is the source release of the NVIDIA Linux open GPU kernel modules,
 version 575.57.08.
 
+# Setup environment for GVM
 
-## How to Build
+This is the scripts for setting up gvm nvidia kernel modules conveniently.
+The setting up process has no difference from original NVIDIA open GPU kernel modules, but wrapped up with requirement preparing and possible issue solution.
+If you want to follow the original setting up process, or want to check out more infomation, see [here](https://github.com/ovg-project/gvm-nvidia-driver-modules/blob/main/README-NVIDIA.md).
 
-To build:
+Following scripts are testes on `g2-standard-8` and `a2-highgpu-1g` on GCP, with image `ubuntu-accelerator-2404-amd64-with-nvidia-580-v20251021` on `x86/64`.
+Need 150GB disk space for installation.
 
-    make modules -j$(nproc)
+## Setup
+```bash
+# Change working directory to ./scripts
+# All the following scripts need to be executed in ./scripts
+cd ./scripts
+```
 
-To install, first uninstall any existing NVIDIA kernel modules.  Then,
-as root:
+```bash
+./download_pkgs.sh
 
-    make modules_install -j$(nproc)
+# Required for images comes with NVIDIA driver
+sudo bash ./uninstall_nv_driver.sh
+# Reboot to complete uninstallation (optional but highly recommended)
+sudo reboot
 
 Note that the kernel modules built here must be used with GSP
 firmware and user-space NVIDIA GPU driver components from a corresponding
 575.57.08 driver release.  This can be achieved by installing
 the NVIDIA GPU driver from the .run file using the `--no-kernel-modules`
 option.  E.g.,
+./install_cuda.sh
+# Select all default options
+./install_nv_driver.sh
+```
 
-    sh ./NVIDIA-Linux-[...].run --no-kernel-modules
+## Compile
 
+```bash
+./compile_modules.sh
+```
 
-## Supported Target CPU Architectures
+## Install/uninstall kernel modules
 
-Currently, the kernel modules can be built for x86_64 or aarch64.
-If cross-compiling, set these variables on the make command line:
+```bash
+./deploy_modules.sh  # if first time deploy kernel modules
+./redeploy_uvm_module.sh  # uninstall previous kernel modules and re-deploy them
+./uninstall_modules.sh  # uninstall previous kernel modules
+```
 
-    TARGET_ARCH=aarch64|x86_64
-    CC
-    LD
-    AR
-    CXX
-    OBJCOPY
+## Running applications
 
-E.g.,
+After those steps, the GVM is installed on the system. Please goes to [GVM](https://github.com/ovg-project/GVM) repo to run applications (e.g. diffusion+vLLM).
 
-    # compile on x86_64 for aarch64
-    make modules -j$(nproc)         \
-        TARGET_ARCH=aarch64         \
-        CC=aarch64-linux-gnu-gcc    \
-        LD=aarch64-linux-gnu-ld     \
-        AR=aarch64-linux-gnu-ar     \
-        CXX=aarch64-linux-gnu-g++   \
-        OBJCOPY=aarch64-linux-gnu-objcopy
+## What to do when complaining about driver not loaded?
 
+Sometimes you might see the following error:
 
-## Other Build Knobs
+```bash
+$ nvidia-smi
+NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver. Make sure that the latest NVIDIA driver is installed and running.
+$ nvitop
+NVML ERROR: Driver Not Loaded
+```
 
-NV_VERBOSE - Set this to "1" to print each complete command executed;
-    otherwise, a succinct "CC" line is printed.
+This usually happens on restart of the VM. To fix this:
 
-DEBUG - Set this to "1" to build the kernel modules as debug.  By default, the
-    build compiles without debugging information.  This also enables
-    various debug log messages in the kernel modules.
+```bash
+./deploy_modules.sh
+```
 
 These variables can be set on the make command line.  E.g.,
 
