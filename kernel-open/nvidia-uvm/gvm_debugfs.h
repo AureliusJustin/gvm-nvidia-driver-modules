@@ -68,12 +68,16 @@ NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_s
 void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvProcessorUuid uuid,
                               NvU64 target_memory, NvU64 current_memory);
 void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim);
-void gvm_notice_force_shrink_work_fn(struct work_struct *work);
 
 void gvm_send_availability_notice(uvm_va_space_t *va_space, NvProcessorUuid uuid,
                                   NvU64 available_memory);
 void gvm_notice_broadcast_availability(uvm_gpu_t *gpu, NvU64 available_bytes);
 
 NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *params);
+
+// umfd (user memory fd) — cooperative reclaim registration
+NV_STATUS gvm_register_umfd(uvm_va_space_t *va_space);
+NV_STATUS gvm_unregister_umfd(uvm_va_space_t *va_space);
+NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space);
 
 #endif  // _GVM_DEBUGFS_H

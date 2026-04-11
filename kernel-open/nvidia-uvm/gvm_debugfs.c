@@ -76,6 +76,45 @@ static int gvm_process_memory_limit_high_show(struct seq_file *m, void *data)
     return 0;
 }
 
+// Unified reclaim path: notify userspace via umfd if registered, then
+// force-evict any remainder. Used by both memory.limit.high writes and
+// broadcast_eviction. The caller blocks until reclaim completes.
+static void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
+                                NvProcessorUuid uuid, NvU64 target_memory)
+{
+    NvU32 gpu_idx = uvm_id_gpu_index(gpu_id);
+    size_t current_memory;
+
+    if (!va_space->gpu_cgroup)
+        return;
+
+    current_memory = (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
+    if (current_memory <= target_memory)
+        return;
+
+    if (va_space->eviction.umfd_registered) {
+        // Phase 1: cooperative reclaim — notify userspace and wait for ack
+        NvU64 current_total = current_memory
+            + (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_swap_current);
+
+        reinit_completion(&va_space->eviction.reclaim_done);
+        gvm_send_eviction_notice(va_space, uuid, target_memory, current_total);
+
+        // Block until userspace acks or grace period expires
+        wait_for_completion_interruptible_timeout(
+            &va_space->eviction.reclaim_done,
+            msecs_to_jiffies(gvm_eviction_grace_period_ms));
+    }
+
+    // Phase 2: force-evict whatever remains above target
+    current_memory = (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
+    if (current_memory > target_memory) {
+        uvm_debugfs_api_charge_gpu_memory_limit(va_space, gpu_id,
+                                                current_memory,
+                                                (size_t)target_memory);
+    }
+}
+
 // Set memory limit (high) for a specific process and GPU
 static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char __user *user_buf,
                                                    size_t count, loff_t *ppos)
@@ -114,9 +153,9 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
             return -EINVAL;
         }
 
-        uvm_debugfs_api_charge_gpu_memory_limit(va_spaces[va_space_index], gpu_debugfs->gpu_id,
-                atomic64_read(&(va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_current)), limit);
         va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_high = limit;
+        gvm_request_reclaim(va_spaces[va_space_index], gpu_debugfs->gpu_id,
+                            uvm_gpu_get(gpu_debugfs->gpu_id)->uuid, limit);
     }
 
     _gvm_release_va_spaces(va_spaces, va_space_count);
@@ -1251,30 +1290,6 @@ NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_s
     return NV_OK;
 }
 
-void gvm_notice_force_shrink_work_fn(struct work_struct *work)
-{
-    struct delayed_work *dwork = to_delayed_work(work);
-    uvm_va_space_t *va_space = container_of(dwork, uvm_va_space_t,
-                                            eviction.force_shrink_work);
-    NvU64 target_memory = va_space->eviction.target_memory; // target physical memory (bytes)
-    uvm_gpu_id_t gpu_id = va_space->eviction.gpu_id;
-    size_t current_memory;
-
-    if (!va_space->gpu_cgroup)
-        return;
-
-    current_memory = (size_t)atomic64_read(
-        &va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_current)
-        + (size_t)atomic64_read(
-        &va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_swap_current);
-
-    if (current_memory > target_memory) {
-        uvm_debugfs_api_charge_gpu_memory_limit(va_space, gpu_id,
-                                                current_memory,
-                                                (size_t)target_memory);
-    }
-}
-
 void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvProcessorUuid uuid,
                               NvU64 target_memory, NvU64 current_memory)
 {
@@ -1352,12 +1367,8 @@ void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim)
 
         NvU64 target_physical_mem = current_physical_mem - reclaim_physical_mem;
 
-        gvm_send_eviction_notice(va_space, gpu->uuid, target_physical_mem,
-                                 current_physical_mem + current_swap_mem);
-
         va_space->eviction.gpu_id = gpu->id;
-        schedule_delayed_work(&va_space->eviction.force_shrink_work,
-                              msecs_to_jiffies(gvm_eviction_grace_period_ms));
+        gvm_request_reclaim(va_space, gpu->id, gpu->uuid, target_physical_mem);
     }
     uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
 }
@@ -1444,5 +1455,25 @@ NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *para
         spin_unlock_irqrestore(&va_space->availability.lock, flags);
     }
 
+    return NV_OK;
+}
+
+NV_STATUS gvm_register_umfd(uvm_va_space_t *va_space)
+{
+    va_space->eviction.umfd_registered = true;
+    return NV_OK;
+}
+
+NV_STATUS gvm_unregister_umfd(uvm_va_space_t *va_space)
+{
+    va_space->eviction.umfd_registered = false;
+    // Wake any blocked reclaim so it falls through to force-evict
+    complete_all(&va_space->eviction.reclaim_done);
+    return NV_OK;
+}
+
+NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space)
+{
+    complete(&va_space->eviction.reclaim_done);
     return NV_OK;
 }

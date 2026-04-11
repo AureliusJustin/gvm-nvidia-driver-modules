@@ -366,10 +366,11 @@ struct uvm_va_space_struct
     // Woken when either has_notice flag is set.
     wait_queue_head_t notice_wait_queue;
 
-    // GPU memory eviction state. When memory pressure is detected, the kernel
-    // sets target_memory and wakes the user-space thread blocking in
-    // UVM_WAIT_EVICTION_NOTICE ioctl. If the process does not shrink within
-    // the grace period, force_shrink_work evicts memory.
+    // GPU memory eviction state. When memory pressure is detected or
+    // memory.limit.high is lowered, the kernel notifies userspace via
+    // UVM_WAIT_NOTICE. If a umfd handler is registered, the kernel blocks
+    // on reclaim_done until userspace acks via UVM_RECLAIM_ACK (with timeout
+    // as safety net). Otherwise, the kernel force-evicts immediately.
     struct
     {
         bool                has_notice;
@@ -377,8 +378,9 @@ struct uvm_va_space_struct
         NvU64               target_memory;  // target physical memory usage (bytes)
         NvU64               current_memory; // current total memory, physical + swap (bytes)
         spinlock_t          lock;
-        struct delayed_work force_shrink_work;
+        struct completion   reclaim_done;   // signaled by UVM_RECLAIM_ACK
         uvm_gpu_id_t        gpu_id;
+        bool                umfd_registered; // userspace handler registered?
     } eviction;
 
     // GPU memory availability state. When memory is below the low watermark,

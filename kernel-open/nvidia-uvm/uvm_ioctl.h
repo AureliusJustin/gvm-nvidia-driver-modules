@@ -1204,6 +1204,30 @@ typedef struct
     NV_STATUS rmStatus;                // OUT
 } UVM_WAIT_NOTICE_PARAMS;
 
+// Register a user memory fault descriptor (umfd) handler for cooperative
+// GPU memory reclaim. When registered, the kernel forwards reclaim requests
+// to userspace via UVM_WAIT_NOTICE before force-evicting. The handler thread
+// should poll UVM_WAIT_NOTICE and ack via UVM_RECLAIM_ACK after reclaiming.
+#define UVM_REGISTER_UMFD                                             UVM_IOCTL_BASE(83)
+typedef struct
+{
+    NV_STATUS rmStatus;                // OUT
+} UVM_REGISTER_UMFD_PARAMS;
+
+#define UVM_UNREGISTER_UMFD                                           UVM_IOCTL_BASE(84)
+typedef struct
+{
+    NV_STATUS rmStatus;                // OUT
+} UVM_UNREGISTER_UMFD_PARAMS;
+
+// Acknowledge completion of cooperative reclaim. Userspace calls this after
+// handling an eviction notice to wake the blocked kernel reclaim path.
+#define UVM_RECLAIM_ACK                                               UVM_IOCTL_BASE(85)
+typedef struct
+{
+    NV_STATUS rmStatus;                // OUT
+} UVM_RECLAIM_ACK_PARAMS;
+
 //
 // Temporary ioctls which should be removed before UVM 8 release
 // Number backwards from 2047 - highest custom ioctl function number

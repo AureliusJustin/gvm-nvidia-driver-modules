@@ -282,7 +282,8 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
     init_waitqueue_head(&va_space->notice_wait_queue);
     spin_lock_init(&va_space->eviction.lock);
     va_space->eviction.has_notice = false;
-    INIT_DELAYED_WORK(&va_space->eviction.force_shrink_work, gvm_notice_force_shrink_work_fn);
+    init_completion(&va_space->eviction.reclaim_done);
+    va_space->eviction.umfd_registered = false;
 
     spin_lock_init(&va_space->availability.lock);
     va_space->availability.has_notice = false;
@@ -528,7 +529,8 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
     list_del(&va_space->list_node);
     uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
 
-    cancel_delayed_work_sync(&va_space->eviction.force_shrink_work);
+    // Wake any thread blocked in gvm_request_reclaim waiting for ack
+    complete_all(&va_space->eviction.reclaim_done);
 
     while (atomic64_read(&va_space->num_debugfs_refs));
 
