@@ -84,6 +84,7 @@ static void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
 {
     NvU32 gpu_idx = uvm_id_gpu_index(gpu_id);
     size_t current_memory;
+    struct uvm_gvm_gpu_eviction_struct *evict;
 
     if (!va_space->gpu_cgroup)
         return;
@@ -92,17 +93,19 @@ static void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
     if (current_memory <= target_memory)
         return;
 
-    if (va_space->gvm_notif->eviction.umfd_registered) {
+    evict = &va_space->gvm_notif->eviction[gpu_idx];
+
+    if (va_space->gvm_notif->umfd_registered) {
         // Phase 1: cooperative reclaim — notify userspace and wait for ack
         NvU64 current_total = current_memory
             + (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_swap_current);
 
-        reinit_completion(&va_space->gvm_notif->eviction.reclaim_done);
-        gvm_send_eviction_notice(va_space, uuid, target_memory, current_total);
+        reinit_completion(&evict->reclaim_done);
+        gvm_send_eviction_notice(va_space, gpu_idx, uuid, target_memory, current_total);
 
         // Block until userspace acks or grace period expires
         wait_for_completion_interruptible_timeout(
-            &va_space->gvm_notif->eviction.reclaim_done,
+            &evict->reclaim_done,
             msecs_to_jiffies(gvm_eviction_grace_period_ms));
     }
 
@@ -1293,17 +1296,18 @@ NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_s
     return NV_OK;
 }
 
-void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvProcessorUuid uuid,
+void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
+                              NvProcessorUuid uuid,
                               NvU64 target_memory, NvU64 current_memory)
 {
     unsigned long flags;
+    struct uvm_gvm_gpu_eviction_struct *evict = &va_space->gvm_notif->eviction[gpu_idx];
 
-    spin_lock_irqsave(&va_space->gvm_notif->eviction.lock, flags);
-    va_space->gvm_notif->eviction.uuid = uuid;
-    va_space->gvm_notif->eviction.target_memory = target_memory;
-    va_space->gvm_notif->eviction.current_memory = current_memory;
-    va_space->gvm_notif->eviction.has_notice = true;
-    spin_unlock_irqrestore(&va_space->gvm_notif->eviction.lock, flags);
+    spin_lock_irqsave(&evict->lock, flags);
+    evict->target_memory = target_memory;
+    evict->current_memory = current_memory;
+    evict->has_notice = true;
+    spin_unlock_irqrestore(&evict->lock, flags);
 
     wake_up_interruptible(&va_space->gvm_notif->notice_wait_queue);
 }
@@ -1402,26 +1406,25 @@ void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim)
 
         NvU64 target_physical_mem = current_physical_mem - reclaim_physical_mem;
 
-        va_space->gvm_notif->eviction.gpu_id = gpu->id;
         gvm_request_reclaim(va_space, gpu->id, gpu->uuid, target_physical_mem);
     }
     uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
 }
 
-void gvm_send_availability_notice(uvm_va_space_t *va_space, NvProcessorUuid uuid,
+void gvm_send_availability_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
                                   NvU64 available_memory)
 {
     unsigned long flags;
+    struct uvm_gvm_gpu_availability_struct *avail = &va_space->gvm_notif->availability[gpu_idx];
 
-    spin_lock_irqsave(&va_space->gvm_notif->availability.lock, flags);
-    if (va_space->gvm_notif->availability.has_notice) {
-        spin_unlock_irqrestore(&va_space->gvm_notif->availability.lock, flags);
+    spin_lock_irqsave(&avail->lock, flags);
+    if (avail->has_notice) {
+        spin_unlock_irqrestore(&avail->lock, flags);
         return;
     }
-    va_space->gvm_notif->availability.uuid = uuid;
-    va_space->gvm_notif->availability.available_memory = available_memory;
-    va_space->gvm_notif->availability.has_notice = true;
-    spin_unlock_irqrestore(&va_space->gvm_notif->availability.lock, flags);
+    avail->available_memory = available_memory;
+    avail->has_notice = true;
+    spin_unlock_irqrestore(&avail->lock, flags);
 
     wake_up_interruptible(&va_space->gvm_notif->notice_wait_queue);
 }
@@ -1454,61 +1457,96 @@ void gvm_notice_broadcast_availability(uvm_gpu_t *gpu, NvU64 available_bytes)
         if (process_current == 0)
             continue;
 
-        gvm_send_availability_notice(va_space, gpu->uuid, per_listener_bytes);
+        gvm_send_availability_notice(va_space, gpu_idx, per_listener_bytes);
     }
     uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
+}
+
+// Check if any GPU has a pending eviction or availability notice
+static bool gvm_any_notice_pending(uvm_gvm_notif_t *notif)
+{
+    unsigned int i;
+    for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
+        if (notif->eviction[i].has_notice || notif->availability[i].has_notice)
+            return true;
+    }
+    return false;
 }
 
 NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *params)
 {
     unsigned long flags;
+    unsigned int i;
     int ret;
+    uvm_gvm_notif_t *notif = va_space->gvm_notif;
 
     atomic_long_inc(&notice_listener_count);
-    ret = wait_event_interruptible(va_space->gvm_notif->notice_wait_queue,
-                                   va_space->gvm_notif->eviction.has_notice ||
-                                   va_space->gvm_notif->availability.has_notice);
+    ret = wait_event_interruptible(notif->notice_wait_queue,
+                                   gvm_any_notice_pending(notif));
     atomic_long_dec(&notice_listener_count);
 
     if (ret)
         return NV_ERR_SIGNAL_PENDING;
 
-    if (va_space->gvm_notif->eviction.has_notice) {
-        spin_lock_irqsave(&va_space->gvm_notif->eviction.lock, flags);
-        params->type = GVM_NOTICE_EVICTION;
-        params->uuid = va_space->gvm_notif->eviction.uuid;
-        params->eviction.target_memory = va_space->gvm_notif->eviction.target_memory;
-        params->eviction.current_memory = va_space->gvm_notif->eviction.current_memory;
-        va_space->gvm_notif->eviction.has_notice = false;
-        spin_unlock_irqrestore(&va_space->gvm_notif->eviction.lock, flags);
-    } else {
-        spin_lock_irqsave(&va_space->gvm_notif->availability.lock, flags);
-        params->type = GVM_NOTICE_AVAILABILITY;
-        params->uuid = va_space->gvm_notif->availability.uuid;
-        params->availability.available_memory = va_space->gvm_notif->availability.available_memory;
-        va_space->gvm_notif->availability.has_notice = false;
-        spin_unlock_irqrestore(&va_space->gvm_notif->availability.lock, flags);
+    // Find the first GPU with a pending notice (eviction takes priority)
+    for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
+        if (notif->eviction[i].has_notice) {
+            uvm_gpu_t *gpu = uvm_gpu_get(uvm_gpu_id_from_index(i));
+
+            spin_lock_irqsave(&notif->eviction[i].lock, flags);
+            params->type = GVM_NOTICE_EVICTION;
+            params->uuid = gpu ? gpu->uuid : (NvProcessorUuid){0};
+            params->eviction.target_memory = notif->eviction[i].target_memory;
+            params->eviction.current_memory = notif->eviction[i].current_memory;
+            notif->eviction[i].has_notice = false;
+            spin_unlock_irqrestore(&notif->eviction[i].lock, flags);
+            return NV_OK;
+        }
     }
 
-    return NV_OK;
+    for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
+        if (notif->availability[i].has_notice) {
+            uvm_gpu_t *gpu = uvm_gpu_get(uvm_gpu_id_from_index(i));
+
+            spin_lock_irqsave(&notif->availability[i].lock, flags);
+            params->type = GVM_NOTICE_AVAILABILITY;
+            params->uuid = gpu ? gpu->uuid : (NvProcessorUuid){0};
+            params->availability.available_memory = notif->availability[i].available_memory;
+            notif->availability[i].has_notice = false;
+            spin_unlock_irqrestore(&notif->availability[i].lock, flags);
+            return NV_OK;
+        }
+    }
+
+    // Spurious wakeup — no notice found
+    return NV_ERR_INVALID_STATE;
 }
 
 NV_STATUS gvm_register_umfd(uvm_va_space_t *va_space)
 {
-    va_space->gvm_notif->eviction.umfd_registered = true;
+    va_space->gvm_notif->umfd_registered = true;
     return NV_OK;
 }
 
 NV_STATUS gvm_unregister_umfd(uvm_va_space_t *va_space)
 {
-    va_space->gvm_notif->eviction.umfd_registered = false;
+    unsigned int i;
+    va_space->gvm_notif->umfd_registered = false;
     // Wake any blocked reclaim so it falls through to force-evict
-    complete_all(&va_space->gvm_notif->eviction.reclaim_done);
+    for (i = 0; i < UVM_ID_MAX_GPUS; i++)
+        complete_all(&va_space->gvm_notif->eviction[i].reclaim_done);
     return NV_OK;
 }
 
-NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space)
+NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space, NvProcessorUuid uuid)
 {
-    complete(&va_space->gvm_notif->eviction.reclaim_done);
+    uvm_gpu_t *gpu = uvm_gpu_get_by_uuid(&uuid);
+    NvU32 gpu_idx;
+
+    if (!gpu)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    gpu_idx = uvm_id_gpu_index(gpu->id);
+    complete(&va_space->gvm_notif->eviction[gpu_idx].reclaim_done);
     return NV_OK;
 }

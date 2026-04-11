@@ -1092,7 +1092,7 @@ static NV_STATUS uvm_api_reclaim_ack(UVM_RECLAIM_ACK_PARAMS *params, struct file
     if (!va_space)
         return NV_ERR_INVALID_ARGUMENT;
 
-    return gvm_reclaim_ack(va_space);
+    return gvm_reclaim_ack(va_space, params->uuid);
 }
 
 static NV_STATUS uvm_debugfs_api_ctrl_cmd_operate_gr_channel_group(UVM_CTRL_CMD_OPERATE_CHANNEL_GROUP_PARAMS *params, uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id) {

@@ -65,11 +65,12 @@ NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_s
 
 // target_memory: target physical memory usage for this process (bytes)
 // current_memory: current total memory usage, physical + swap (bytes)
-void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvProcessorUuid uuid,
+void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
+                              NvProcessorUuid uuid,
                               NvU64 target_memory, NvU64 current_memory);
 void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim);
 
-void gvm_send_availability_notice(uvm_va_space_t *va_space, NvProcessorUuid uuid,
+void gvm_send_availability_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
                                   NvU64 available_memory);
 void gvm_notice_broadcast_availability(uvm_gpu_t *gpu, NvU64 available_bytes);
 
@@ -78,6 +79,6 @@ NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *para
 // umfd (user memory fd) — cooperative reclaim registration
 NV_STATUS gvm_register_umfd(uvm_va_space_t *va_space);
 NV_STATUS gvm_unregister_umfd(uvm_va_space_t *va_space);
-NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space);
+NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space, NvProcessorUuid uuid);
 
 #endif  // _GVM_DEBUGFS_H

@@ -1222,9 +1222,11 @@ typedef struct
 
 // Acknowledge completion of cooperative reclaim. Userspace calls this after
 // handling an eviction notice to wake the blocked kernel reclaim path.
+// The uuid identifies which GPU's reclaim is being acknowledged.
 #define UVM_RECLAIM_ACK                                               UVM_IOCTL_BASE(85)
 typedef struct
 {
+    NvProcessorUuid uuid;              // IN: GPU UUID being acknowledged
     NV_STATUS rmStatus;                // OUT
 } UVM_RECLAIM_ACK_PARAMS;
 

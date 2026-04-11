@@ -205,13 +205,16 @@ static bool uvm_init_gpu_cgroup(uvm_va_space_t *va_space) {
         va_space->gpu_cgroup = (uvm_gpu_cgroup_t *)uvm_kvmalloc_zero(sizeof(uvm_gpu_cgroup_t) * UVM_ID_MAX_GPUS);
         va_space->gvm_notif = (uvm_gvm_notif_t *)uvm_kvmalloc_zero(sizeof(uvm_gvm_notif_t));
         if (va_space->gvm_notif) {
+            unsigned int i;
             init_waitqueue_head(&va_space->gvm_notif->notice_wait_queue);
-            spin_lock_init(&va_space->gvm_notif->eviction.lock);
-            va_space->gvm_notif->eviction.has_notice = false;
-            init_completion(&va_space->gvm_notif->eviction.reclaim_done);
-            va_space->gvm_notif->eviction.umfd_registered = false;
-            spin_lock_init(&va_space->gvm_notif->availability.lock);
-            va_space->gvm_notif->availability.has_notice = false;
+            va_space->gvm_notif->umfd_registered = false;
+            for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
+                spin_lock_init(&va_space->gvm_notif->eviction[i].lock);
+                va_space->gvm_notif->eviction[i].has_notice = false;
+                init_completion(&va_space->gvm_notif->eviction[i].reclaim_done);
+                spin_lock_init(&va_space->gvm_notif->availability[i].lock);
+                va_space->gvm_notif->availability[i].has_notice = false;
+            }
         }
     }
 
@@ -534,8 +537,11 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
     uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
 
     // Wake any thread blocked in gvm_request_reclaim waiting for ack
-    if (va_space->gvm_notif)
-        complete_all(&va_space->gvm_notif->eviction.reclaim_done);
+    if (va_space->gvm_notif) {
+        unsigned int i;
+        for (i = 0; i < UVM_ID_MAX_GPUS; i++)
+            complete_all(&va_space->gvm_notif->eviction[i].reclaim_done);
+    }
 
     while (atomic64_read(&va_space->num_debugfs_refs));
 
