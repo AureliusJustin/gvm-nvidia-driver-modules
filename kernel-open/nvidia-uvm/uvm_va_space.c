@@ -200,8 +200,19 @@ static bool uvm_init_gpu_cgroup(uvm_va_space_t *va_space) {
 
     if (existing_va_space) {
         va_space->gpu_cgroup = existing_va_space->gpu_cgroup;
+        va_space->gvm_notif = existing_va_space->gvm_notif;
     } else {
         va_space->gpu_cgroup = (uvm_gpu_cgroup_t *)uvm_kvmalloc_zero(sizeof(uvm_gpu_cgroup_t) * UVM_ID_MAX_GPUS);
+        va_space->gvm_notif = (uvm_gvm_notif_t *)uvm_kvmalloc_zero(sizeof(uvm_gvm_notif_t));
+        if (va_space->gvm_notif) {
+            init_waitqueue_head(&va_space->gvm_notif->notice_wait_queue);
+            spin_lock_init(&va_space->gvm_notif->eviction.lock);
+            va_space->gvm_notif->eviction.has_notice = false;
+            init_completion(&va_space->gvm_notif->eviction.reclaim_done);
+            va_space->gvm_notif->eviction.umfd_registered = false;
+            spin_lock_init(&va_space->gvm_notif->availability.lock);
+            va_space->gvm_notif->availability.has_notice = false;
+        }
     }
 
     return existing_va_space == NULL;
@@ -232,7 +243,7 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
         gcgroup_allocated = NV_TRUE;
     }
 
-    if (!va_space->gpu_cgroup) {
+    if (!va_space->gpu_cgroup || !va_space->gvm_notif) {
         status = NV_ERR_NO_MEMORY;
         goto fail;
     }
@@ -279,15 +290,6 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
 
     init_waitqueue_head(&va_space->va_space_mm.last_retainer_wait_queue);
     init_waitqueue_head(&va_space->gpu_va_space_deferred_free.wait_queue);
-    init_waitqueue_head(&va_space->notice_wait_queue);
-    spin_lock_init(&va_space->eviction.lock);
-    va_space->eviction.has_notice = false;
-    init_completion(&va_space->eviction.reclaim_done);
-    va_space->eviction.umfd_registered = false;
-
-    spin_lock_init(&va_space->availability.lock);
-    va_space->availability.has_notice = false;
-
     va_space->mapping = mapping;
     va_space->test.page_prefetch_enabled = true;
 
@@ -336,8 +338,10 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
     return NV_OK;
 
 fail_gcgroup:
-    if (gcgroup_allocated)
+    if (gcgroup_allocated) {
+        uvm_kvfree(va_space->gvm_notif);
         uvm_kvfree(va_space->gpu_cgroup);
+    }
 fail:
     uvm_perf_heuristics_unload(va_space);
     uvm_perf_destroy_va_space_events(&va_space->perf_events);
@@ -530,7 +534,8 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
     uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
 
     // Wake any thread blocked in gvm_request_reclaim waiting for ack
-    complete_all(&va_space->eviction.reclaim_done);
+    if (va_space->gvm_notif)
+        complete_all(&va_space->gvm_notif->eviction.reclaim_done);
 
     while (atomic64_read(&va_space->num_debugfs_refs));
 
@@ -686,9 +691,11 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
     uvm_mutex_unlock(&g_uvm_global.global_lock);
 
     // Protected by fget to avoid UAF
-    // Remove debugfs directory for this process
+    // Remove debugfs directory for this process (last va_space for this PID)
     if (!uvm_find_va_space_by_pid(va_space->pid)) {
         gvm_debugfs_remove_process_dir(va_space->pid);
+        uvm_kvfree(va_space->gvm_notif);
+        va_space->gvm_notif = NULL;
         uvm_kvfree(va_space->gpu_cgroup);
         va_space->gpu_cgroup = NULL;
     }

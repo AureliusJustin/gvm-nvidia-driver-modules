@@ -158,6 +158,41 @@ struct uvm_gpu_cgroup_struct
     size_t registered_count;
 };
 
+// Per-process GVM notification state, shared across all va_spaces for the
+// same PID. Allocated once with the gpu_cgroup array and pointer-shared.
+struct uvm_gvm_notif_struct
+{
+    // Shared wait queue for all GVM notification types (eviction + availability).
+    // Woken when either has_notice flag is set.
+    wait_queue_head_t notice_wait_queue;
+
+    // GPU memory eviction state. When memory pressure is detected or
+    // memory.limit.high is lowered, the kernel notifies userspace via
+    // UVM_WAIT_NOTICE. If a umfd handler is registered, the kernel blocks
+    // on reclaim_done until userspace acks via UVM_RECLAIM_ACK (with timeout
+    // as safety net). Otherwise, the kernel force-evicts immediately.
+    struct
+    {
+        bool                has_notice;
+        NvProcessorUuid     uuid;
+        NvU64               target_memory;  // target physical memory usage (bytes)
+        NvU64               current_memory; // current total memory, physical + swap (bytes)
+        spinlock_t          lock;
+        struct completion   reclaim_done;   // signaled by UVM_RECLAIM_ACK
+        uvm_gpu_id_t        gpu_id;
+        bool                umfd_registered; // userspace handler registered?
+    } eviction;
+
+    // GPU memory availability state.
+    struct
+    {
+        bool                has_notice;
+        NvProcessorUuid     uuid;
+        NvU64               available_memory;
+        spinlock_t          lock;
+    } availability;
+};
+
 typedef struct
 {
     int                  numa_node;
@@ -362,36 +397,9 @@ struct uvm_va_space_struct
     // A pointer to a [UVM_ID_MAX_GPUS] array whose element is uvm_gpu_cgroup_t
     uvm_gpu_cgroup_t *gpu_cgroup;
 
-    // Shared wait queue for all GVM notification types (eviction + availability).
-    // Woken when either has_notice flag is set.
-    wait_queue_head_t notice_wait_queue;
-
-    // GPU memory eviction state. When memory pressure is detected or
-    // memory.limit.high is lowered, the kernel notifies userspace via
-    // UVM_WAIT_NOTICE. If a umfd handler is registered, the kernel blocks
-    // on reclaim_done until userspace acks via UVM_RECLAIM_ACK (with timeout
-    // as safety net). Otherwise, the kernel force-evicts immediately.
-    struct
-    {
-        bool                has_notice;
-        NvProcessorUuid     uuid;
-        NvU64               target_memory;  // target physical memory usage (bytes)
-        NvU64               current_memory; // current total memory, physical + swap (bytes)
-        spinlock_t          lock;
-        struct completion   reclaim_done;   // signaled by UVM_RECLAIM_ACK
-        uvm_gpu_id_t        gpu_id;
-        bool                umfd_registered; // userspace handler registered?
-    } eviction;
-
-    // GPU memory availability state. When memory is below the low watermark,
-    // the kernel wakes the user-space thread blocking in UVM_WAIT_AVAILABILITY_NOTICE ioctl.
-    struct
-    {
-        bool                has_notice;
-        NvProcessorUuid     uuid;
-        NvU64               available_memory;
-        spinlock_t          lock;
-    } availability;
+    // Per-process notification state, shared across all va_spaces for the
+    // same PID. Pointer-shared like gpu_cgroup.
+    uvm_gvm_notif_t *gvm_notif;
 
     // Tracking of GPU VA spaces which have dropped the VA space lock and are
     // pending destruction. uvm_va_space_mm_shutdown has to wait for those
