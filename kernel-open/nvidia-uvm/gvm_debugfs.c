@@ -16,8 +16,6 @@
 static struct dentry *gvm_debugfs_root;
 static struct dentry *gvm_debugfs_processes_dir;
 
-static unsigned int gvm_eviction_grace_period_ms = 100;
-
 // Hash table for per-process debugfs directories
 #define GVM_DEBUGFS_HASH_BITS 8
 static DEFINE_HASHTABLE(gvm_debugfs_dirs, GVM_DEBUGFS_HASH_BITS);
@@ -97,10 +95,8 @@ void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
         reinit_completion(&evict->reclaim_done);
         gvm_send_eviction_notice(va_space, gpu_idx, uuid, target_memory, current_total);
 
-        // Block until userspace acks or grace period expires
-        wait_for_completion_interruptible_timeout(
-            &evict->reclaim_done,
-            msecs_to_jiffies(gvm_eviction_grace_period_ms));
+        // Safe to wait forever — caller is stalled in page fault
+        wait_for_completion(&evict->reclaim_done);
     }
 
     // Phase 2: force-evict whatever remains above target
@@ -805,48 +801,6 @@ int gvm_debugfs_remove_gpu_dir(pid_t pid, uvm_gpu_id_t gpu_id)
 // Main debugfs interface
 //
 
-static int gvm_eviction_grace_period_show(struct seq_file *m, void *data)
-{
-    seq_printf(m, "%u\n", gvm_eviction_grace_period_ms);
-    return 0;
-}
-
-static ssize_t gvm_eviction_grace_period_write(struct file *file, const char __user *user_buf,
-                                               size_t count, loff_t *ppos)
-{
-    char buf[32];
-    unsigned int val;
-    int error;
-
-    if (count >= sizeof(buf))
-        return -EINVAL;
-
-    if (copy_from_user(buf, user_buf, count))
-        return -EFAULT;
-
-    buf[count] = '\0';
-
-    error = kstrtouint(buf, 10, &val);
-    if (error != 0)
-        return error;
-
-    gvm_eviction_grace_period_ms = val;
-    return count;
-}
-
-static int gvm_eviction_grace_period_open(struct inode *inode, struct file *file)
-{
-    return single_open(file, gvm_eviction_grace_period_show, NULL);
-}
-
-static const struct file_operations gvm_eviction_grace_period_fops = {
-    .open = gvm_eviction_grace_period_open,
-    .read = seq_read,
-    .write = gvm_eviction_grace_period_write,
-    .llseek = seq_lseek,
-    .release = single_release,
-};
-
 int gvm_debugfs_init(void)
 {
     // Create root directory
@@ -862,10 +816,6 @@ int gvm_debugfs_init(void)
     // Create global process list file
     if (!debugfs_create_file("list", 0444, gvm_debugfs_processes_dir, NULL,
                              &gvm_processes_list_fops))
-        goto cleanup_processes;
-
-    if (!debugfs_create_file("eviction.grace_period_ms", 0644, gvm_debugfs_root, NULL,
-                             &gvm_eviction_grace_period_fops))
         goto cleanup_processes;
 
     return 0;
