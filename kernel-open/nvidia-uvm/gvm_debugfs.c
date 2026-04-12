@@ -141,16 +141,24 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
     if (va_space_count == 0)
         return -ENOENT;
 
-    // All va_spaces for the same PID share gpu_cgroup and gvm_notif.
-    // Validate and set the limit on the first one, then reclaim once.
+    // All va_spaces for the same PID share gpu_cgroup.
+    // Set the limit on the first one, then force-evict if over limit.
     for (va_space_index = 0; va_space_index < va_space_count; ++va_space_index) {
         if (va_spaces[va_space_index]->gpu_cgroup == NULL)
             continue;
 
-        va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_high = limit;
-        gvm_request_reclaim(va_spaces[va_space_index], gpu_debugfs->gpu_id,
-                            uvm_gpu_get(gpu_debugfs->gpu_id)->uuid, limit);
-        break;  // shared gpu_cgroup — one reclaim is sufficient
+        NvU32 gpu_idx = uvm_id_gpu_index(gpu_debugfs->gpu_id);
+        va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_limit_high = limit;
+
+        // Synchronous force-evict if current exceeds new limit
+        size_t current_mem = (size_t)atomic64_read(
+            &va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_current);
+        if (current_mem > limit) {
+            uvm_debugfs_api_charge_gpu_memory_limit(
+                va_spaces[va_space_index], gpu_debugfs->gpu_id,
+                current_mem, limit);
+        }
+        break;  // shared gpu_cgroup — one operation is sufficient
     }
 
     _gvm_release_va_spaces(va_spaces, va_space_count);
