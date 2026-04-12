@@ -186,11 +186,11 @@ struct uvm_gvm_notif_struct
     // Whether a umfd handler is registered for cooperative reclaim.
     bool umfd_registered;
 
-    // Per-GPU eviction state. When memory.limit.high is lowered or a
-    // process exceeds its limit during allocation, the kernel notifies
-    // userspace via UVM_WAIT_NOTICE. If umfd is registered, the kernel
-    // blocks on per-GPU reclaim_done until userspace acks via
-    // UVM_RECLAIM_ACK (with timeout as safety net). Otherwise, force-evicts.
+    // Per-GPU eviction state. When a process exceeds its limit_high
+    // during allocation (page fault), the kernel notifies userspace via
+    // UVM_WAIT_NOTICE if umfd is registered and current > limit_low.
+    // The kernel blocks on per-GPU reclaim_done until userspace acks
+    // via UVM_RECLAIM_ACK, then force-evicts remainder to limit_high.
     struct uvm_gvm_gpu_eviction_struct eviction[UVM_ID_MAX_GPUS];
 
     // Per-GPU reallocation state. When scheduler raises memory.limit.low

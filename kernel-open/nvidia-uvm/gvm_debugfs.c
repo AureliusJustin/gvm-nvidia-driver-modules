@@ -60,9 +60,6 @@ static int gvm_process_memory_limit_high_show(struct seq_file *m, void *data)
     return 0;
 }
 
-// Unified reclaim path used by all three cases: memory.limit.high write,
-// and per-process over-limit allocation.
-//
 // Called from the page fault / allocation path when current > limit_high.
 // The process is stalled, so we can safely wait forever.
 //
