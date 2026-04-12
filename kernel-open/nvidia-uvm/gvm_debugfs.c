@@ -63,12 +63,17 @@ static int gvm_process_memory_limit_high_show(struct seq_file *m, void *data)
 // Unified reclaim path used by all three cases: memory.limit.high write,
 // and per-process over-limit allocation.
 //
-// Policy (following Linux cgroup semantics for memory.low):
-//   - If memory_current > memory_limit_low and umfd is registered,
-//     try cooperative reclaim first (the process has voluntary memory to free).
-//   - If memory_current <= memory_limit_low, skip notification (all memory
-//     is essential, nothing the user can voluntarily release).
-//   - Force-evict whatever remains above target.
+// Called from the page fault / allocation path when current > limit_high.
+// The process is stalled, so we can safely wait forever.
+//
+// Two-phase reclaim:
+//   Phase 1 (cooperative): If current > limit_low and umfd registered,
+//     ask the process to voluntarily reclaim down to limit_low. Memory
+//     above limit_low is "voluntary" — the process chooses what to free.
+//   Phase 2 (force): Force-evict whatever remains above limit_high
+//     (target_memory). This covers the "essential" memory between
+//     limit_low and limit_high when limit_low > limit_high, plus
+//     anything userspace didn't free in phase 1.
 void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
                          NvProcessorUuid uuid, NvU64 target_memory)
 {
@@ -85,21 +90,23 @@ void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
 
     evict = &va_space->gvm_notif->eviction[gpu_idx];
 
-    // Phase 1: cooperative reclaim if the process has reclaimable memory
-    // (current above limit_low) and a umfd handler is registered.
+    // Phase 1: cooperative reclaim of voluntary memory (above limit_low).
+    // The cooperative target is limit_low, not limit_high — the process
+    // can only voluntarily release memory above its soft entitlement.
     if (va_space->gvm_notif->umfd_registered &&
         current_memory > va_space->gpu_cgroup[gpu_idx].memory_limit_low) {
+        NvU64 cooperative_target = va_space->gpu_cgroup[gpu_idx].memory_limit_low;
         NvU64 current_total = current_memory
             + (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_swap_current);
 
         reinit_completion(&evict->reclaim_done);
-        gvm_send_eviction_notice(va_space, gpu_idx, uuid, target_memory, current_total);
+        gvm_send_eviction_notice(va_space, gpu_idx, uuid, cooperative_target, current_total);
 
         // Safe to wait forever — caller is stalled in page fault
         wait_for_completion(&evict->reclaim_done);
     }
 
-    // Phase 2: force-evict whatever remains above target
+    // Phase 2: force-evict whatever remains above limit_high (target_memory).
     current_memory = (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
     if (current_memory > target_memory) {
         uvm_debugfs_api_charge_gpu_memory_limit(va_space, gpu_id,
