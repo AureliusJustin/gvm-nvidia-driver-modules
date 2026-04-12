@@ -16,21 +16,7 @@
 static struct dentry *gvm_debugfs_root;
 static struct dentry *gvm_debugfs_processes_dir;
 
-// Global GPU memory high watermark (percentage, 0-100).
-// When GPU memory utilization exceeds this threshold, todo
-static unsigned int gvm_gpu_mem_high_watermark = 95;
-
-// Global GPU memory low watermark (percentage, 0-100). When eviction is
-// triggered by the high watermark, it continues until GPU memory utilization
-// drops below this threshold.
-static unsigned int gvm_gpu_mem_low_watermark = 85;
-
 static unsigned int gvm_eviction_grace_period_ms = 100;
-static unsigned int gvm_eviction_notify_throttle_ms = 1000;
-
-static atomic_long_t last_eviction_notify_jiffies = ATOMIC_LONG_INIT(0);
-
-static atomic_long_t notice_listener_count = ATOMIC_LONG_INIT(0);
 
 // Hash table for per-process debugfs directories
 #define GVM_DEBUGFS_HASH_BITS 8
@@ -77,7 +63,7 @@ static int gvm_process_memory_limit_high_show(struct seq_file *m, void *data)
 }
 
 // Unified reclaim path used by all three cases: memory.limit.high write,
-// broadcast_eviction, and per-process over-limit allocation.
+// and per-process over-limit allocation.
 //
 // Policy (following Linux cgroup semantics for memory.low):
 //   - If memory_current > memory_limit_low and umfd is registered,
@@ -796,113 +782,6 @@ int gvm_debugfs_remove_gpu_dir(pid_t pid, uvm_gpu_id_t gpu_id)
 // Main debugfs interface
 //
 
-static int gvm_gpu_mem_high_watermark_show(struct seq_file *m, void *data)
-{
-    seq_printf(m, "%u\n", gvm_gpu_mem_high_watermark);
-    return 0;
-}
-
-static ssize_t gvm_gpu_mem_high_watermark_write(struct file *file, const char __user *user_buf,
-                                                size_t count, loff_t *ppos)
-{
-    char buf[32];
-    unsigned int val;
-    int error;
-
-    if (count >= sizeof(buf))
-        return -EINVAL;
-
-    if (copy_from_user(buf, user_buf, count))
-        return -EFAULT;
-
-    buf[count] = '\0';
-
-    error = kstrtouint(buf, 10, &val);
-    if (error != 0)
-        return error;
-
-    if (val > 100 || val == 0) {
-        UVM_ERR_PRINT("gpu_mem_high_watermark must be 1-100 but got %u\n", val);
-        return -EINVAL;
-    }
-
-    if (val < gvm_gpu_mem_low_watermark) {
-        UVM_ERR_PRINT("gpu_mem_high_watermark (%u) must not be less than low_watermark (%u)\n",
-                       val, gvm_gpu_mem_low_watermark);
-        return -EINVAL;
-    }
-
-    gvm_gpu_mem_high_watermark = val;
-    // todo: if we should evict some memory to free up space for the new allocation
-    return count;
-}
-
-static int gvm_gpu_mem_high_watermark_open(struct inode *inode, struct file *file)
-{
-    return single_open(file, gvm_gpu_mem_high_watermark_show, NULL);
-}
-
-static const struct file_operations gvm_gpu_mem_high_watermark_fops = {
-    .open = gvm_gpu_mem_high_watermark_open,
-    .read = seq_read,
-    .write = gvm_gpu_mem_high_watermark_write,
-    .llseek = seq_lseek,
-    .release = single_release,
-};
-
-static int gvm_gpu_mem_low_watermark_show(struct seq_file *m, void *data)
-{
-    seq_printf(m, "%u\n", gvm_gpu_mem_low_watermark);
-    return 0;
-}
-
-static ssize_t gvm_gpu_mem_low_watermark_write(struct file *file, const char __user *user_buf,
-                                               size_t count, loff_t *ppos)
-{
-    char buf[32];
-    unsigned int val;
-    int error;
-
-    if (count >= sizeof(buf))
-        return -EINVAL;
-
-    if (copy_from_user(buf, user_buf, count))
-        return -EFAULT;
-
-    buf[count] = '\0';
-
-    error = kstrtouint(buf, 10, &val);
-    if (error != 0)
-        return error;
-
-    if (val > 100 || val == 0) {
-        UVM_ERR_PRINT("gpu_mem_low_watermark must be 1-100 but got %u\n", val);
-        return -EINVAL;
-    }
-
-    if (val > gvm_gpu_mem_high_watermark) {
-        UVM_ERR_PRINT("gpu_mem_low_watermark (%u) must not exceed high_watermark (%u)\n",
-                       val, gvm_gpu_mem_high_watermark);
-        return -EINVAL;
-    }
-
-    gvm_gpu_mem_low_watermark = val;
-    return count;
-}
-
-static int gvm_gpu_mem_low_watermark_open(struct inode *inode, struct file *file)
-{
-    return single_open(file, gvm_gpu_mem_low_watermark_show, NULL);
-}
-
-static const struct file_operations gvm_gpu_mem_low_watermark_fops = {
-    .open = gvm_gpu_mem_low_watermark_open,
-    .read = seq_read,
-    .write = gvm_gpu_mem_low_watermark_write,
-    .llseek = seq_lseek,
-    .release = single_release,
-};
-
 static int gvm_eviction_grace_period_show(struct seq_file *m, void *data)
 {
     seq_printf(m, "%u\n", gvm_eviction_grace_period_ms);
@@ -928,12 +807,6 @@ static ssize_t gvm_eviction_grace_period_write(struct file *file, const char __u
     if (error != 0)
         return error;
 
-    if (val >= gvm_eviction_notify_throttle_ms) {
-        UVM_ERR_PRINT("eviction_grace_period_ms (%u) must be less than notify_throttle_ms (%u)\n",
-                       val, gvm_eviction_notify_throttle_ms);
-        return -EINVAL;
-    }
-
     gvm_eviction_grace_period_ms = val;
     return count;
 }
@@ -947,54 +820,6 @@ static const struct file_operations gvm_eviction_grace_period_fops = {
     .open = gvm_eviction_grace_period_open,
     .read = seq_read,
     .write = gvm_eviction_grace_period_write,
-    .llseek = seq_lseek,
-    .release = single_release,
-};
-
-static int gvm_eviction_notify_throttle_show(struct seq_file *m, void *data)
-{
-    seq_printf(m, "%u\n", gvm_eviction_notify_throttle_ms);
-    return 0;
-}
-
-static ssize_t gvm_eviction_notify_throttle_write(struct file *file, const char __user *user_buf,
-                                                   size_t count, loff_t *ppos)
-{
-    char buf[32];
-    unsigned int val;
-    int error;
-
-    if (count >= sizeof(buf))
-        return -EINVAL;
-
-    if (copy_from_user(buf, user_buf, count))
-        return -EFAULT;
-
-    buf[count] = '\0';
-
-    error = kstrtouint(buf, 10, &val);
-    if (error != 0)
-        return error;
-
-    if (val <= gvm_eviction_grace_period_ms) {
-        UVM_ERR_PRINT("eviction_notify_throttle_ms (%u) must be greater than grace_period_ms (%u)\n",
-                       val, gvm_eviction_grace_period_ms);
-        return -EINVAL;
-    }
-
-    gvm_eviction_notify_throttle_ms = val;
-    return count;
-}
-
-static int gvm_eviction_notify_throttle_open(struct inode *inode, struct file *file)
-{
-    return single_open(file, gvm_eviction_notify_throttle_show, NULL);
-}
-
-static const struct file_operations gvm_eviction_notify_throttle_fops = {
-    .open = gvm_eviction_notify_throttle_open,
-    .read = seq_read,
-    .write = gvm_eviction_notify_throttle_write,
     .llseek = seq_lseek,
     .release = single_release,
 };
@@ -1016,20 +841,8 @@ int gvm_debugfs_init(void)
                              &gvm_processes_list_fops))
         goto cleanup_processes;
 
-    if (!debugfs_create_file("memory.watermark.high", 0644, gvm_debugfs_root, NULL,
-                             &gvm_gpu_mem_high_watermark_fops))
-        goto cleanup_processes;
-
-    if (!debugfs_create_file("memory.watermark.low", 0644, gvm_debugfs_root, NULL,
-                             &gvm_gpu_mem_low_watermark_fops))
-        goto cleanup_processes;
-
     if (!debugfs_create_file("eviction.grace_period_ms", 0644, gvm_debugfs_root, NULL,
                              &gvm_eviction_grace_period_fops))
-        goto cleanup_processes;
-
-    if (!debugfs_create_file("eviction.notify_throttle_ms", 0644, gvm_debugfs_root, NULL,
-                             &gvm_eviction_notify_throttle_fops))
         goto cleanup_processes;
 
     return 0;
@@ -1171,13 +984,6 @@ size_t get_gpu_memcg_limit_low(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id) {
     return va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_low;
 }
 
-unsigned int get_gpu_mem_high_watermark(void) {
-    return gvm_gpu_mem_high_watermark;
-}
-
-unsigned int get_gpu_mem_low_watermark(void) {
-    return gvm_gpu_mem_low_watermark;
-}
 
 NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id) {
     UVM_ASSERT(va_space->gpu_cgroup);
@@ -1221,153 +1027,12 @@ void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
     wake_up_interruptible(&va_space->gvm_notif->notice_wait_queue);
 }
 
-// bytes_to_reclaim: the target total physical memory bytes 
-// to reclaim from all processes on the GPU, always > 0
-void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim)
-{
-    unsigned long now = jiffies;
-    unsigned long last;
-    uvm_va_space_t *va_space;
-    NvU32 gpu_idx = uvm_id_gpu_index(gpu->id);
-
-    last = atomic_long_read(&last_eviction_notify_jiffies);
-    if (time_before(now, last + msecs_to_jiffies(gvm_eviction_notify_throttle_ms)))
-        return;
-    if (atomic_long_cmpxchg(&last_eviction_notify_jiffies, last, now) != last)
-        return;
-
-    uvm_mutex_lock(&g_uvm_global.va_spaces.lock);
-
-    NvU64 total_above_low = 0;
-
-    // First pass: aggregate memory above limit_low per unique process.
-    // Multiple va_spaces for the same PID share gpu_cgroup, so deduplicate
-    // by skipping va_spaces whose gpu_cgroup was already counted.
-    list_for_each_entry(va_space, &g_uvm_global.va_spaces.list, list_node) {
-        if (!va_space->gpu_cgroup)
-            continue;
-
-        // Skip if a prior va_space in this iteration shares the same gpu_cgroup
-        uvm_va_space_t *prev;
-        bool duplicate = false;
-        list_for_each_entry(prev, &g_uvm_global.va_spaces.list, list_node) {
-            if (prev == va_space)
-                break;
-            if (prev->gpu_cgroup == va_space->gpu_cgroup) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate)
-            continue;
-
-        NvU64 current_physical_mem = (NvU64)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
-        NvU64 limit_low = (NvU64)va_space->gpu_cgroup[gpu_idx].memory_limit_low;
-        NvU64 above_low = (current_physical_mem > limit_low) ? current_physical_mem - limit_low : 0;
-
-        total_above_low += above_low;
-    }
-
-    // Second pass: proportionally distribute reclaim, one request per process.
-    list_for_each_entry(va_space, &g_uvm_global.va_spaces.list, list_node) {
-        if (!va_space->gpu_cgroup)
-            continue;
-
-        // Deduplicate: only process the first va_space per gpu_cgroup
-        uvm_va_space_t *prev;
-        bool duplicate = false;
-        list_for_each_entry(prev, &g_uvm_global.va_spaces.list, list_node) {
-            if (prev == va_space)
-                break;
-            if (prev->gpu_cgroup == va_space->gpu_cgroup) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate)
-            continue;
-
-        NvU64 current_physical_mem = (NvU64)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
-        if (current_physical_mem == 0)
-            continue;
-
-        NvU64 limit_low = (NvU64)va_space->gpu_cgroup[gpu_idx].memory_limit_low;
-        NvU64 above_low = (current_physical_mem > limit_low) ? current_physical_mem - limit_low : 0;
-        NvU64 reclaim_physical_mem = 0;
-
-        if (total_above_low > 0 && bytes_to_reclaim <= total_above_low) {
-            reclaim_physical_mem = mul_u64_u64_div_u64(above_low, bytes_to_reclaim, total_above_low);
-        } else {
-            reclaim_physical_mem = above_low;
-        }
-
-        if (reclaim_physical_mem == 0)
-            continue;
-
-        NvU64 target_physical_mem = current_physical_mem - reclaim_physical_mem;
-
-        gvm_request_reclaim(va_space, gpu->id, gpu->uuid, target_physical_mem);
-    }
-    uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
-}
-
-void gvm_send_availability_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
-                                  NvU64 available_memory)
-{
-    unsigned long flags;
-    struct uvm_gvm_gpu_availability_struct *avail = &va_space->gvm_notif->availability[gpu_idx];
-
-    spin_lock_irqsave(&avail->lock, flags);
-    if (avail->has_notice) {
-        spin_unlock_irqrestore(&avail->lock, flags);
-        return;
-    }
-    avail->available_memory = available_memory;
-    avail->has_notice = true;
-    spin_unlock_irqrestore(&avail->lock, flags);
-
-    wake_up_interruptible(&va_space->gvm_notif->notice_wait_queue);
-}
-
-void gvm_notice_broadcast_availability(uvm_gpu_t *gpu, NvU64 available_bytes)
-{
-    unsigned long now = jiffies;
-    unsigned long last;
-    uvm_va_space_t *va_space;
-
-    last = atomic_long_read(&last_eviction_notify_jiffies);
-    if (time_before(now, last + msecs_to_jiffies(gvm_eviction_notify_throttle_ms)))
-        return;
-    if (atomic_long_cmpxchg(&last_eviction_notify_jiffies, last, now) != last)
-        return;
-
-    long listener_count = atomic_long_read(&notice_listener_count);
-    if (listener_count <= 0)
-        return;
-
-    NvU64 per_listener_bytes = available_bytes / (NvU64)listener_count;
-
-    uvm_mutex_lock(&g_uvm_global.va_spaces.lock);
-    list_for_each_entry(va_space, &g_uvm_global.va_spaces.list, list_node) {
-        if (!va_space->gpu_cgroup)
-            continue;
-
-        NvU32 gpu_idx = uvm_id_gpu_index(gpu->id);
-        NvU64 process_current = (NvU64)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
-        if (process_current == 0)
-            continue;
-
-        gvm_send_availability_notice(va_space, gpu_idx, per_listener_bytes);
-    }
-    uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
-}
-
-// Check if any GPU has a pending eviction or availability notice
+// Check if any GPU has a pending eviction notice
 static bool gvm_any_notice_pending(uvm_gvm_notif_t *notif)
 {
     unsigned int i;
     for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
-        if (notif->eviction[i].has_notice || notif->availability[i].has_notice)
+        if (notif->eviction[i].has_notice)
             return true;
     }
     return false;
@@ -1380,15 +1045,12 @@ NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *para
     int ret;
     uvm_gvm_notif_t *notif = va_space->gvm_notif;
 
-    atomic_long_inc(&notice_listener_count);
     ret = wait_event_interruptible(notif->notice_wait_queue,
                                    gvm_any_notice_pending(notif));
-    atomic_long_dec(&notice_listener_count);
 
     if (ret)
         return NV_ERR_SIGNAL_PENDING;
 
-    // Find the first GPU with a pending notice (eviction takes priority)
     for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
         if (notif->eviction[i].has_notice) {
             uvm_gpu_t *gpu = uvm_gpu_get(uvm_gpu_id_from_index(i));
@@ -1396,24 +1058,10 @@ NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *para
             spin_lock_irqsave(&notif->eviction[i].lock, flags);
             params->type = GVM_NOTICE_EVICTION;
             params->uuid = gpu ? gpu->uuid : (NvProcessorUuid){0};
-            params->eviction.target_memory = notif->eviction[i].target_memory;
-            params->eviction.current_memory = notif->eviction[i].current_memory;
+            params->target_memory = notif->eviction[i].target_memory;
+            params->current_memory = notif->eviction[i].current_memory;
             notif->eviction[i].has_notice = false;
             spin_unlock_irqrestore(&notif->eviction[i].lock, flags);
-            return NV_OK;
-        }
-    }
-
-    for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
-        if (notif->availability[i].has_notice) {
-            uvm_gpu_t *gpu = uvm_gpu_get(uvm_gpu_id_from_index(i));
-
-            spin_lock_irqsave(&notif->availability[i].lock, flags);
-            params->type = GVM_NOTICE_AVAILABILITY;
-            params->uuid = gpu ? gpu->uuid : (NvProcessorUuid){0};
-            params->availability.available_memory = notif->availability[i].available_memory;
-            notif->availability[i].has_notice = false;
-            spin_unlock_irqrestore(&notif->availability[i].lock, flags);
             return NV_OK;
         }
     }

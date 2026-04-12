@@ -212,8 +212,6 @@ static bool uvm_init_gpu_cgroup(uvm_va_space_t *va_space) {
                 spin_lock_init(&va_space->gvm_notif->eviction[i].lock);
                 va_space->gvm_notif->eviction[i].has_notice = false;
                 init_completion(&va_space->gvm_notif->eviction[i].reclaim_done);
-                spin_lock_init(&va_space->gvm_notif->availability[i].lock);
-                va_space->gvm_notif->availability[i].has_notice = false;
             }
         }
     }

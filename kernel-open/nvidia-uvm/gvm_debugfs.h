@@ -56,8 +56,6 @@ int try_uncharge_gpu_memcg_debugfs(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id
 size_t get_gpu_memcg_current(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id);
 size_t get_gpu_memcg_limit_high(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id);
 size_t get_gpu_memcg_limit_low(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id);
-unsigned int get_gpu_mem_high_watermark(void);
-unsigned int get_gpu_mem_low_watermark(void);
 
 NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id);
 
@@ -66,16 +64,9 @@ NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_s
 void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
                          NvProcessorUuid uuid, NvU64 target_memory);
 
-// target_memory: target physical memory usage for this process (bytes)
-// current_memory: current total memory usage, physical + swap (bytes)
 void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
                               NvProcessorUuid uuid,
                               NvU64 target_memory, NvU64 current_memory);
-void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim);
-
-void gvm_send_availability_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
-                                  NvU64 available_memory);
-void gvm_notice_broadcast_availability(uvm_gpu_t *gpu, NvU64 available_bytes);
 
 NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *params);
 

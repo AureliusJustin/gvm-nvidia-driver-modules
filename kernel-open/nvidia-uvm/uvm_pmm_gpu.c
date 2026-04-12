@@ -2600,15 +2600,6 @@ void free_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 
     if (try_free)
         (void)free_next_available_root_chunk(pmm, type);
-    uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
-    if (gpu->mem_info.size > 0 && gpu->pmm.pma_stats) {
-        unsigned int low_watermark = get_gpu_mem_low_watermark();
-        NvU64 available_bytes = (NvU64)READ_ONCE(gpu->pmm.pma_stats->numFreePages64k) * SZ_64K;
-        NvU64 low_threshold = gpu->mem_info.size * (100 - low_watermark) / 100;
-
-        if (available_bytes > low_threshold)
-            gvm_notice_broadcast_availability(gpu, available_bytes);
-    }
 }
 
 // Finds and frees the next root chunk of the given type (if any) that can be

@@ -1184,7 +1184,6 @@ typedef struct
 typedef enum
 {
     GVM_NOTICE_EVICTION     = 0,
-    GVM_NOTICE_AVAILABILITY = 1,
 } gvm_notice_type_t;
 
 #define UVM_WAIT_NOTICE                                               UVM_IOCTL_BASE(82)
@@ -1192,15 +1191,8 @@ typedef struct
 {
     NvProcessorUuid   uuid;            // OUT: GPU UUID
     gvm_notice_type_t type;            // OUT
-    union {
-        struct {
-            NvU64 target_memory;       // target physical memory usage (bytes)
-            NvU64 current_memory;      // current total memory, physical + swap (bytes)
-        } eviction;
-        struct {
-            NvU64 available_memory;    // available GPU memory (bytes)
-        } availability;
-    };
+    NvU64 target_memory;               // OUT: target physical memory usage (bytes)
+    NvU64 current_memory;              // OUT: current total memory, physical + swap (bytes)
     NV_STATUS rmStatus;                // OUT
 } UVM_WAIT_NOTICE_PARAMS;
 

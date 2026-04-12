@@ -167,34 +167,22 @@ struct uvm_gvm_gpu_eviction_struct
     struct completion   reclaim_done;   // signaled by UVM_RECLAIM_ACK
 };
 
-// Per-GPU availability state within the per-process notification struct.
-struct uvm_gvm_gpu_availability_struct
-{
-    bool                has_notice;
-    NvU64               available_memory;
-    spinlock_t          lock;
-};
-
 // Per-process GVM notification state, shared across all va_spaces for the
 // same PID. Allocated once with the gpu_cgroup array and pointer-shared.
 struct uvm_gvm_notif_struct
 {
-    // Shared wait queue for all GVM notification types (eviction + availability).
-    // Woken when any per-GPU has_notice flag is set.
+    // Woken when any per-GPU eviction has_notice flag is set.
     wait_queue_head_t notice_wait_queue;
 
     // Whether a umfd handler is registered for cooperative reclaim.
     bool umfd_registered;
 
-    // Per-GPU eviction state. When memory pressure is detected or
-    // memory.limit.high is lowered, the kernel notifies userspace via
-    // UVM_WAIT_NOTICE. If umfd is registered, the kernel blocks on
-    // per-GPU reclaim_done until userspace acks via UVM_RECLAIM_ACK
-    // (with timeout as safety net). Otherwise, force-evicts immediately.
+    // Per-GPU eviction state. When memory.limit.high is lowered or a
+    // process exceeds its limit during allocation, the kernel notifies
+    // userspace via UVM_WAIT_NOTICE. If umfd is registered, the kernel
+    // blocks on per-GPU reclaim_done until userspace acks via
+    // UVM_RECLAIM_ACK (with timeout as safety net). Otherwise, force-evicts.
     struct uvm_gvm_gpu_eviction_struct eviction[UVM_ID_MAX_GPUS];
-
-    // Per-GPU availability state.
-    struct uvm_gvm_gpu_availability_struct availability[UVM_ID_MAX_GPUS];
 };
 
 typedef struct
