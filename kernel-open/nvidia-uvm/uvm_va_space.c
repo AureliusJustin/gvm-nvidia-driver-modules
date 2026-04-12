@@ -211,7 +211,7 @@ static bool uvm_init_gpu_cgroup(uvm_va_space_t *va_space) {
             for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
                 spin_lock_init(&va_space->gvm_notif->eviction[i].lock);
                 va_space->gvm_notif->eviction[i].has_notice = false;
-                init_completion(&va_space->gvm_notif->eviction[i].reclaim_done);
+                va_space->gvm_notif->eviction[i].notice_active = false;
                 spin_lock_init(&va_space->gvm_notif->realloc[i].lock);
                 va_space->gvm_notif->realloc[i].has_notice = false;
             }
@@ -535,13 +535,6 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
     uvm_mutex_lock(&g_uvm_global.va_spaces.lock);
     list_del(&va_space->list_node);
     uvm_mutex_unlock(&g_uvm_global.va_spaces.lock);
-
-    // Wake any thread blocked in gvm_request_reclaim waiting for ack
-    if (va_space->gvm_notif) {
-        unsigned int i;
-        for (i = 0; i < UVM_ID_MAX_GPUS; i++)
-            complete_all(&va_space->gvm_notif->eviction[i].reclaim_done);
-    }
 
     while (atomic64_read(&va_space->num_debugfs_refs));
 

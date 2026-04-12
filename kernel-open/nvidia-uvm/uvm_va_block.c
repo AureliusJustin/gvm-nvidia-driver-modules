@@ -2218,11 +2218,10 @@ static NV_STATUS block_alloc_gpu_chunk(uvm_va_block_t *block,
             status = NV_ERR_NO_MEMORY;
         }
         else if (va_space && get_gpu_memcg_current(va_space, gpu->id) > get_gpu_memcg_limit_high(va_space, gpu->id)) {
-            // Over hard limit: try cooperative reclaim first (if current > limit_low),
-            // then force-evict remainder. Target is the hard limit.
-            gvm_request_reclaim(va_space, gpu->id, gpu->uuid,
-                                get_gpu_memcg_limit_high(va_space, gpu->id));
+            // Over hard limit: force-evict. Also send an advisory
+            // notification so userspace can shrink voluntarily.
             evict_flags |= UVM_PMM_ALLOC_FLAGS_EVICT_FORCE;
+            gvm_request_reclaim(va_space, gpu->id, gpu->uuid);
             status = NV_ERR_NO_MEMORY;
         }
         else {

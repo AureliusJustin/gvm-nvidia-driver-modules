@@ -61,18 +61,12 @@ static int gvm_process_memory_limit_high_show(struct seq_file *m, void *data)
 }
 
 // Called from the page fault / allocation path when current > limit_high.
-// The process is stalled, so we can safely wait forever.
-//
-// Two-phase reclaim:
-//   Phase 1 (cooperative): If current > limit_low and umfd registered,
-//     ask the process to voluntarily reclaim down to limit_low. Memory
-//     above limit_low is "voluntary" — the process chooses what to free.
-//   Phase 2 (force): Force-evict whatever remains above limit_high
-//     (target_memory). This covers the "essential" memory between
-//     limit_low and limit_high when limit_low > limit_high, plus
-//     anything userspace didn't free in phase 1.
+// If umfd is registered, current > limit_low, and no notice is already
+// pending, fire a one-shot advisory notification so userspace can
+// voluntarily shrink. No waiting — the caller proceeds to force-evict
+// immediately, so the fault-service thread is never blocked.
 void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
-                         NvProcessorUuid uuid, NvU64 target_memory)
+                         NvProcessorUuid uuid)
 {
     NvU32 gpu_idx = uvm_id_gpu_index(gpu_id);
     size_t current_memory;
@@ -80,35 +74,22 @@ void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
 
     if (!va_space->gpu_cgroup)
         return;
+    if (!va_space->gvm_notif->umfd_registered)
+        return;
 
     current_memory = (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
-    if (current_memory <= target_memory)
+    if (current_memory <= va_space->gpu_cgroup[gpu_idx].memory_limit_low)
         return;
 
     evict = &va_space->gvm_notif->eviction[gpu_idx];
 
-    // Phase 1: cooperative reclaim of voluntary memory (above limit_low).
-    // The cooperative target is limit_low, not limit_high — the process
-    // can only voluntarily release memory above its soft entitlement.
-    if (va_space->gvm_notif->umfd_registered &&
-        current_memory > va_space->gpu_cgroup[gpu_idx].memory_limit_low) {
+    // Only send if no notice cycle is active (avoid flooding userspace).
+    // notice_active stays true from send until userspace calls reclaim_ack.
+    if (!evict->notice_active) {
         NvU64 cooperative_target = va_space->gpu_cgroup[gpu_idx].memory_limit_low;
         NvU64 current_total = current_memory
             + (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_swap_current);
-
-        reinit_completion(&evict->reclaim_done);
         gvm_send_eviction_notice(va_space, gpu_idx, uuid, cooperative_target, current_total);
-
-        // Safe to wait forever — caller is stalled in page fault
-        wait_for_completion(&evict->reclaim_done);
-    }
-
-    // Phase 2: force-evict whatever remains above limit_high (target_memory).
-    current_memory = (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
-    if (current_memory > target_memory) {
-        uvm_debugfs_api_charge_gpu_memory_limit(va_space, gpu_id,
-                                                current_memory,
-                                                (size_t)target_memory);
     }
 }
 
@@ -999,6 +980,7 @@ void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
     evict->target_memory = target_memory;
     evict->current_memory = current_memory;
     evict->has_notice = true;
+    evict->notice_active = true;
     spin_unlock_irqrestore(&evict->lock, flags);
 
     wake_up_interruptible(&va_space->gvm_notif->notice_wait_queue);
@@ -1086,11 +1068,7 @@ NV_STATUS gvm_register_umfd(uvm_va_space_t *va_space)
 
 NV_STATUS gvm_unregister_umfd(uvm_va_space_t *va_space)
 {
-    unsigned int i;
     va_space->gvm_notif->umfd_registered = false;
-    // Wake any blocked reclaim so it falls through to force-evict
-    for (i = 0; i < UVM_ID_MAX_GPUS; i++)
-        complete_all(&va_space->gvm_notif->eviction[i].reclaim_done);
     return NV_OK;
 }
 
@@ -1098,11 +1076,16 @@ NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space, NvProcessorUuid uuid)
 {
     uvm_gpu_t *gpu = uvm_gpu_get_by_uuid(&uuid);
     NvU32 gpu_idx;
+    unsigned long flags;
 
     if (!gpu)
         return NV_ERR_INVALID_ARGUMENT;
 
     gpu_idx = uvm_id_gpu_index(gpu->id);
-    complete(&va_space->gvm_notif->eviction[gpu_idx].reclaim_done);
+
+    spin_lock_irqsave(&va_space->gvm_notif->eviction[gpu_idx].lock, flags);
+    va_space->gvm_notif->eviction[gpu_idx].notice_active = false;
+    spin_unlock_irqrestore(&va_space->gvm_notif->eviction[gpu_idx].lock, flags);
+
     return NV_OK;
 }
