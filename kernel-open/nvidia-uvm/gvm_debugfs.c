@@ -436,11 +436,6 @@ static ssize_t gvm_process_memory_limit_low_write(struct file *file, const char 
         if (va_spaces[va_space_index]->gpu_cgroup == NULL)
             continue;
 
-        if (limit_low < va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_min) {
-            _gvm_release_va_spaces(va_spaces, va_space_count);
-            return -EINVAL;
-        }
-
         va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_low = limit_low;
     }
 
@@ -457,81 +452,6 @@ static const struct file_operations gvm_process_memory_limit_low_fops = {
     .open = gvm_process_memory_limit_low_open,
     .read = seq_read,
     .write = gvm_process_memory_limit_low_write,
-    .llseek = seq_lseek,
-    .release = single_release,
-};
-
-static int gvm_process_memory_limit_min_show(struct seq_file *m, void *data)
-{
-    struct gvm_gpu_debugfs *gpu_debugfs;
-    uvm_gpu_cgroup_t *gpu_cgroup;
-
-    gpu_debugfs = m->private;
-    if (!gpu_debugfs)
-        return -ENOENT;
-
-    gpu_cgroup = _gvm_find_gpu_cgroup_by_pid(gpu_debugfs->pid);
-    if (!gpu_cgroup)
-        return -ENOENT;
-
-    seq_printf(m, "%zu\n", gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_min);
-
-    return 0;
-}
-
-static ssize_t gvm_process_memory_limit_min_write(struct file *file, const char __user *user_buf,
-                                                   size_t count, loff_t *ppos)
-{
-    struct seq_file *m = file->private_data;
-    struct gvm_gpu_debugfs *gpu_debugfs = m->private;
-    uvm_va_space_t *va_spaces[GVM_MAX_VA_SPACES];
-    size_t va_space_index;
-    size_t va_space_count;
-    char buf[32];
-    size_t limit_min;
-    int error;
-
-    if (count >= sizeof(buf))
-        return -EINVAL;
-
-    if (copy_from_user(buf, user_buf, count))
-        return -EFAULT;
-
-    buf[count] = '\0';
-
-    error = kstrtoul(buf, 10, (unsigned long *) &limit_min);
-    if (error != 0)
-        return error;
-
-    va_space_count = _gvm_find_and_acquire_va_spaces_by_pid(gpu_debugfs->pid, va_spaces, GVM_MAX_VA_SPACES);
-    if (va_space_count == 0)
-        return -ENOENT;
-
-    for (va_space_index = 0; va_space_index < va_space_count; ++va_space_index) {
-        if (va_spaces[va_space_index]->gpu_cgroup == NULL)
-            continue;
-
-        if (limit_min > va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_low) {
-            _gvm_release_va_spaces(va_spaces, va_space_count);
-            return -EINVAL;
-        }
-
-        va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_min = limit_min;
-    }
-
-    _gvm_release_va_spaces(va_spaces, va_space_count);
-    return count;
-}
-
-static int gvm_process_memory_limit_min_open(struct inode *inode, struct file *file)
-{
-    return single_open(file, gvm_process_memory_limit_min_show, inode->i_private);
-}
-
-static const struct file_operations gvm_process_memory_limit_min_fops = {
-    .open = gvm_process_memory_limit_min_open,
-    .read = seq_read,
-    .write = gvm_process_memory_limit_min_write,
     .llseek = seq_lseek,
     .release = single_release,
 };
@@ -754,7 +674,6 @@ int gvm_debugfs_create_gpu_dir(pid_t pid, uvm_gpu_id_t gpu_id)
         UVM_ASSERT(va_space->gpu_cgroup != NULL);
         va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_high = -1ULL;
         va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_low = 0;
-        va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_min = 0;
         atomic64_set(&(va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_current), 0);
         atomic64_set(&(va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_swap_current), 0);
 
@@ -785,13 +704,6 @@ int gvm_debugfs_create_gpu_dir(pid_t pid, uvm_gpu_id_t gpu_id)
     gpu_debugfs->memory_limit_low = debugfs_create_file("memory.limit.low", 0644, gpu_debugfs->gpu_dir,
                                                        gpu_debugfs, &gvm_process_memory_limit_low_fops);
     if (!gpu_debugfs->memory_limit_low) {
-        ret = -ENOMEM;
-        goto cleanup;
-    }
-
-    gpu_debugfs->memory_limit_min = debugfs_create_file("memory.limit.min", 0644, gpu_debugfs->gpu_dir,
-                                                       gpu_debugfs, &gvm_process_memory_limit_min_fops);
-    if (!gpu_debugfs->memory_limit_min) {
         ret = -ENOMEM;
         goto cleanup;
     }
@@ -1259,11 +1171,6 @@ size_t get_gpu_memcg_limit_low(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id) {
     return va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_low;
 }
 
-size_t get_gpu_memcg_limit_min(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id) {
-    UVM_ASSERT(va_space->gpu_cgroup);
-    return va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_min;
-}
-
 unsigned int get_gpu_mem_high_watermark(void) {
     return gvm_gpu_mem_high_watermark;
 }
@@ -1332,9 +1239,8 @@ void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim)
     uvm_mutex_lock(&g_uvm_global.va_spaces.lock);
 
     NvU64 total_above_low = 0;
-    NvU64 total_above_min = 0;
 
-    // First pass: aggregate memory above limits per unique process.
+    // First pass: aggregate memory above limit_low per unique process.
     // Multiple va_spaces for the same PID share gpu_cgroup, so deduplicate
     // by skipping va_spaces whose gpu_cgroup was already counted.
     list_for_each_entry(va_space, &g_uvm_global.va_spaces.list, list_node) {
@@ -1357,12 +1263,9 @@ void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim)
 
         NvU64 current_physical_mem = (NvU64)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
         NvU64 limit_low = (NvU64)va_space->gpu_cgroup[gpu_idx].memory_limit_low;
-        NvU64 limit_min = (NvU64)va_space->gpu_cgroup[gpu_idx].memory_limit_min;
         NvU64 above_low = (current_physical_mem > limit_low) ? current_physical_mem - limit_low : 0;
-        NvU64 above_min = (current_physical_mem > limit_min) ? current_physical_mem - limit_min : 0;
 
         total_above_low += above_low;
-        total_above_min += above_min;
     }
 
     // Second pass: proportionally distribute reclaim, one request per process.
@@ -1388,19 +1291,14 @@ void gvm_notice_broadcast_eviction(uvm_gpu_t *gpu, NvU64 bytes_to_reclaim)
         if (current_physical_mem == 0)
             continue;
 
-        NvU64 current_swap_mem = (NvU64)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_swap_current);
         NvU64 limit_low = (NvU64)va_space->gpu_cgroup[gpu_idx].memory_limit_low;
-        NvU64 limit_min = (NvU64)va_space->gpu_cgroup[gpu_idx].memory_limit_min;
         NvU64 above_low = (current_physical_mem > limit_low) ? current_physical_mem - limit_low : 0;
-        NvU64 above_min = (current_physical_mem > limit_min) ? current_physical_mem - limit_min : 0;
         NvU64 reclaim_physical_mem = 0;
 
-        if (bytes_to_reclaim <= total_above_low) {
+        if (total_above_low > 0 && bytes_to_reclaim <= total_above_low) {
             reclaim_physical_mem = mul_u64_u64_div_u64(above_low, bytes_to_reclaim, total_above_low);
-        } else if (bytes_to_reclaim <= total_above_min) {
-            reclaim_physical_mem = mul_u64_u64_div_u64(above_min, bytes_to_reclaim, total_above_min);
         } else {
-            reclaim_physical_mem = above_min;
+            reclaim_physical_mem = above_low;
         }
 
         if (reclaim_physical_mem == 0)

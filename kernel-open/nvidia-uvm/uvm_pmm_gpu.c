@@ -1649,7 +1649,7 @@ static NV_STATUS pick_and_evict_root_chunk(uvm_pmm_gpu_t *pmm,
     uvm_gpu_chunk_t *chunk;
     uvm_gpu_root_chunk_t *root_chunk;
     uvm_va_space_t *va_space;
-    size_t memory_current, memory_limit_high, memory_limit_min;
+    size_t memory_current, memory_limit_high, memory_limit_low;
     size_t skip_count = 0;
 
     UVM_ASSERT(uvm_parent_gpu_supports_eviction(gpu->parent));
@@ -1664,19 +1664,21 @@ static NV_STATUS pick_and_evict_root_chunk(uvm_pmm_gpu_t *pmm,
         chunk = &root_chunk->chunk;
         memory_current = 0;
         memory_limit_high = 0;
-        memory_limit_min = 0;
+        memory_limit_low = 0;
         va_space = NULL;
         if (chunk->va_block) {
             va_space = uvm_va_block_get_va_space_maybe_dead(chunk->va_block);
             if (va_space) {
                 memory_current = atomic64_read(&(va_space->gpu_cgroup[uvm_id_gpu_index(gpu->id)].memory_current));
                 memory_limit_high = va_space->gpu_cgroup[uvm_id_gpu_index(gpu->id)].memory_limit_high;
-                memory_limit_min = va_space->gpu_cgroup[uvm_id_gpu_index(gpu->id)].memory_limit_min;
+                memory_limit_low = va_space->gpu_cgroup[uvm_id_gpu_index(gpu->id)].memory_limit_low;
             }
         }
 
+        // Skip evicting from processes at or below their soft-protection limit,
+        // unless this is a force-eviction (process over its own hard limit).
         if (!(flags & UVM_PMM_ALLOC_FLAGS_EVICT_FORCE) && va_space &&
-            memory_limit_min > 0 && memory_current <= memory_limit_min) {
+            memory_limit_low > 0 && memory_current <= memory_limit_low) {
             uvm_spin_lock(&pmm->list_lock);
             uvm_gpu_chunk_set_in_eviction(chunk, false);
             chunk_update_lists_locked(pmm, chunk);
