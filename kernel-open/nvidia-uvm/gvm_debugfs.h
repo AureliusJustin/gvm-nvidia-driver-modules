@@ -68,6 +68,9 @@ void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
                               NvProcessorUuid uuid,
                               NvU64 target_memory, NvU64 current_memory);
 
+void gvm_send_reallocation_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
+                                  NvU64 target_memory, NvU64 current_memory);
+
 NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *params);
 
 // umfd (user memory fd) — cooperative reclaim registration

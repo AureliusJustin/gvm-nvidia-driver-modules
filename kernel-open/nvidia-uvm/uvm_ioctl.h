@@ -1184,6 +1184,7 @@ typedef struct
 typedef enum
 {
     GVM_NOTICE_EVICTION     = 0,
+    GVM_NOTICE_REALLOCATION = 1,
 } gvm_notice_type_t;
 
 #define UVM_WAIT_NOTICE                                               UVM_IOCTL_BASE(82)

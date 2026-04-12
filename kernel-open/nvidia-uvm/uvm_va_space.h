@@ -167,11 +167,20 @@ struct uvm_gvm_gpu_eviction_struct
     struct completion   reclaim_done;   // signaled by UVM_RECLAIM_ACK
 };
 
+// Per-GPU reallocation state. Fire-and-forget — kernel doesn't block.
+struct uvm_gvm_gpu_realloc_struct
+{
+    bool                has_notice;
+    NvU64               target_memory;  // new limit_low (what process can grow to)
+    NvU64               current_memory;
+    spinlock_t          lock;
+};
+
 // Per-process GVM notification state, shared across all va_spaces for the
 // same PID. Allocated once with the gpu_cgroup array and pointer-shared.
 struct uvm_gvm_notif_struct
 {
-    // Woken when any per-GPU eviction has_notice flag is set.
+    // Woken when any per-GPU notice flag is set.
     wait_queue_head_t notice_wait_queue;
 
     // Whether a umfd handler is registered for cooperative reclaim.
@@ -183,6 +192,11 @@ struct uvm_gvm_notif_struct
     // blocks on per-GPU reclaim_done until userspace acks via
     // UVM_RECLAIM_ACK (with timeout as safety net). Otherwise, force-evicts.
     struct uvm_gvm_gpu_eviction_struct eviction[UVM_ID_MAX_GPUS];
+
+    // Per-GPU reallocation state. When scheduler raises memory.limit.low
+    // above current usage, kernel sends a reallocation notice so the
+    // process can expand (e.g., increase batch size). Non-blocking.
+    struct uvm_gvm_gpu_realloc_struct realloc[UVM_ID_MAX_GPUS];
 };
 
 typedef struct
