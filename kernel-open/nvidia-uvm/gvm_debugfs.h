@@ -63,6 +63,11 @@ unsigned int get_gpu_mem_low_watermark(void);
 
 NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id);
 
+// Unified reclaim: cooperative notification (if umfd registered and
+// current > limit_low), then force-evict remainder above target.
+void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
+                         NvProcessorUuid uuid, NvU64 target_memory);
+
 // target_memory: target physical memory usage for this process (bytes)
 // current_memory: current total memory usage, physical + swap (bytes)
 void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,

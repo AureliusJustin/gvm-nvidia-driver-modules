@@ -76,11 +76,17 @@ static int gvm_process_memory_limit_high_show(struct seq_file *m, void *data)
     return 0;
 }
 
-// Unified reclaim path: notify userspace via umfd if registered, then
-// force-evict any remainder. Used by both memory.limit.high writes and
-// broadcast_eviction. The caller blocks until reclaim completes.
-static void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
-                                NvProcessorUuid uuid, NvU64 target_memory)
+// Unified reclaim path used by all three cases: memory.limit.high write,
+// broadcast_eviction, and per-process over-limit allocation.
+//
+// Policy (following Linux cgroup semantics for memory.low):
+//   - If memory_current > memory_limit_low and umfd is registered,
+//     try cooperative reclaim first (the process has voluntary memory to free).
+//   - If memory_current <= memory_limit_low, skip notification (all memory
+//     is essential, nothing the user can voluntarily release).
+//   - Force-evict whatever remains above target.
+void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
+                         NvProcessorUuid uuid, NvU64 target_memory)
 {
     NvU32 gpu_idx = uvm_id_gpu_index(gpu_id);
     size_t current_memory;
@@ -95,8 +101,10 @@ static void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
 
     evict = &va_space->gvm_notif->eviction[gpu_idx];
 
-    if (va_space->gvm_notif->umfd_registered) {
-        // Phase 1: cooperative reclaim — notify userspace and wait for ack
+    // Phase 1: cooperative reclaim if the process has reclaimable memory
+    // (current above limit_low) and a umfd handler is registered.
+    if (va_space->gvm_notif->umfd_registered &&
+        current_memory > va_space->gpu_cgroup[gpu_idx].memory_limit_low) {
         NvU64 current_total = current_memory
             + (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_swap_current);
 
@@ -152,11 +160,6 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
     for (va_space_index = 0; va_space_index < va_space_count; ++va_space_index) {
         if (va_spaces[va_space_index]->gpu_cgroup == NULL)
             continue;
-
-        if (limit < va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_low) {
-            _gvm_release_va_spaces(va_spaces, va_space_count);
-            return -EINVAL;
-        }
 
         va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_high = limit;
         gvm_request_reclaim(va_spaces[va_space_index], gpu_debugfs->gpu_id,
@@ -433,8 +436,7 @@ static ssize_t gvm_process_memory_limit_low_write(struct file *file, const char 
         if (va_spaces[va_space_index]->gpu_cgroup == NULL)
             continue;
 
-        if (limit_low > va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_high ||
-            limit_low < va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_min) {
+        if (limit_low < va_spaces[va_space_index]->gpu_cgroup[uvm_id_gpu_index(gpu_debugfs->gpu_id)].memory_limit_min) {
             _gvm_release_va_spaces(va_spaces, va_space_count);
             return -EINVAL;
         }
