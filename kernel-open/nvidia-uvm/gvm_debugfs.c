@@ -122,24 +122,32 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
     if (va_space_count == 0)
         return -ENOENT;
 
-    // All va_spaces for the same PID share gpu_cgroup.
-    // Set the limit on the first one, then force-evict if over limit.
-    for (va_space_index = 0; va_space_index < va_space_count; ++va_space_index) {
-        if (va_spaces[va_space_index]->gpu_cgroup == NULL)
-            continue;
-
+    // All va_spaces for the same PID share gpu_cgroup, so the limit only
+    // needs to be set once.  However, each va_space has its own VA ranges,
+    // so we must call the eviction function on ALL va_spaces to ensure
+    // pages across all CUDA contexts are evicted.
+    {
         NvU32 gpu_idx = uvm_id_gpu_index(gpu_debugfs->gpu_id);
-        va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_limit_high = limit;
+        bool limit_set = false;
 
-        // Synchronous force-evict if current exceeds new limit
-        size_t current_mem = (size_t)atomic64_read(
-            &va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_current);
-        if (current_mem > limit) {
-            uvm_debugfs_api_charge_gpu_memory_limit(
-                va_spaces[va_space_index], gpu_debugfs->gpu_id,
-                current_mem, limit);
+        for (va_space_index = 0; va_space_index < va_space_count; ++va_space_index) {
+            if (va_spaces[va_space_index]->gpu_cgroup == NULL)
+                continue;
+
+            if (!limit_set) {
+                va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_limit_high = limit;
+                limit_set = true;
+            }
+
+            // Synchronous force-evict from each va_space
+            size_t current_mem = (size_t)atomic64_read(
+                &va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_current);
+            if (current_mem > limit) {
+                uvm_debugfs_api_charge_gpu_memory_limit(
+                    va_spaces[va_space_index], gpu_debugfs->gpu_id,
+                    current_mem, limit);
+            }
         }
-        break;  // shared gpu_cgroup — one operation is sufficient
     }
 
     _gvm_release_va_spaces(va_spaces, va_space_count);
