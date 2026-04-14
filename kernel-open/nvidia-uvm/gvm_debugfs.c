@@ -120,6 +120,7 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
     {
         NvU32 gpu_idx = uvm_id_gpu_index(gpu_debugfs->gpu_id);
         uvm_va_space_t *first_va_space = NULL;
+        size_t original_mem;
 
         // 1) Update limit and force-evict across all va_spaces.
         for (va_space_index = 0; va_space_index < va_space_count; ++va_space_index) {
@@ -129,6 +130,8 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
             if (!first_va_space) {
                 va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_limit_high = limit;
                 first_va_space = va_spaces[va_space_index];
+                original_mem = (size_t)atomic64_read(
+                    &first_va_space->gpu_cgroup[gpu_idx].memory_current);
             }
 
             // Synchronous force-evict from each va_space if over limit.
@@ -144,10 +147,8 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
         // 2) Notify AFTER limit is updated and eviction is done.
         if (first_va_space && first_va_space->gvm_notif &&
             first_va_space->gvm_notif->umfd_registered) {
-            size_t current_mem = (size_t)atomic64_read(
-                &first_va_space->gpu_cgroup[gpu_idx].memory_current);
             gvm_send_limit_notice(first_va_space, gpu_idx,
-                                  limit, current_mem);
+                                  limit, original_mem);
         }
     }
 
