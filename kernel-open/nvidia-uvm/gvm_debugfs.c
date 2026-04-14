@@ -102,6 +102,17 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
     if (error != 0)
         return error;
 
+    // Clamp to GPU physical capacity so userspace never sees a
+    // nonsensical value (e.g. when the user writes -1 for "unlimited").
+    {
+        uvm_gpu_t *gpu = uvm_gpu_get(gpu_debugfs->gpu_id);
+        if (gpu) {
+            size_t gpu_capacity = gpu->mem_info.max_allocatable_address + 1;
+            if (limit > gpu_capacity)
+                limit = gpu_capacity;
+        }
+    }
+
     va_space_count = _gvm_find_and_acquire_va_spaces_by_pid(gpu_debugfs->pid, va_spaces, GVM_MAX_VA_SPACES);
     if (va_space_count == 0)
         return -ENOENT;
