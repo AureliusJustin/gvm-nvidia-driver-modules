@@ -119,24 +119,16 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
 
     {
         NvU32 gpu_idx = uvm_id_gpu_index(gpu_debugfs->gpu_id);
-        bool limit_set = false;
+        uvm_va_space_t *first_va_space = NULL;
 
+        // 1) Update limit and force-evict across all va_spaces.
         for (va_space_index = 0; va_space_index < va_space_count; ++va_space_index) {
             if (va_spaces[va_space_index]->gpu_cgroup == NULL)
                 continue;
 
-            if (!limit_set) {
+            if (!first_va_space) {
                 va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_limit_high = limit;
-
-                // Always notify userspace when limit_high is set.
-                if (va_spaces[va_space_index]->gvm_notif &&
-                    va_spaces[va_space_index]->gvm_notif->umfd_registered) {
-                    size_t current_mem = (size_t)atomic64_read(
-                        &va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_current);
-                    gvm_send_limit_notice(va_spaces[va_space_index], gpu_idx,
-                                          limit, current_mem);
-                }
-                limit_set = true;
+                first_va_space = va_spaces[va_space_index];
             }
 
             // Synchronous force-evict from each va_space if over limit.
@@ -147,6 +139,15 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
                     va_spaces[va_space_index], gpu_debugfs->gpu_id,
                     current_mem, limit);
             }
+        }
+
+        // 2) Notify AFTER limit is updated and eviction is done.
+        if (first_va_space && first_va_space->gvm_notif &&
+            first_va_space->gvm_notif->umfd_registered) {
+            size_t current_mem = (size_t)atomic64_read(
+                &first_va_space->gpu_cgroup[gpu_idx].memory_current);
+            gvm_send_limit_notice(first_va_space, gpu_idx,
+                                  limit, current_mem);
         }
     }
 
@@ -660,7 +661,11 @@ int gvm_debugfs_create_gpu_dir(pid_t pid, uvm_gpu_id_t gpu_id)
 
     if (va_space) {
         UVM_ASSERT(va_space->gpu_cgroup != NULL);
-        va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_high = -1ULL;
+        {
+            uvm_gpu_t *gpu = uvm_gpu_get(gpu_id);
+            size_t gpu_capacity = gpu ? (gpu->mem_info.max_allocatable_address + 1) : -1ULL;
+            va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_high = gpu_capacity;
+        }
         va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_limit_low = 0;
         atomic64_set(&(va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_current), 0);
         atomic64_set(&(va_space->gpu_cgroup[uvm_id_gpu_index(gpu_id)].memory_swap_current), 0);
