@@ -1085,16 +1085,6 @@ static NV_STATUS uvm_api_unregister_umfd(UVM_UNREGISTER_UMFD_PARAMS *params, str
     return gvm_unregister_umfd(va_space);
 }
 
-static NV_STATUS uvm_api_reclaim_ack(UVM_RECLAIM_ACK_PARAMS *params, struct file *filp)
-{
-    uvm_va_space_t *va_space = uvm_va_space_get(filp);
-
-    if (!va_space)
-        return NV_ERR_INVALID_ARGUMENT;
-
-    return gvm_reclaim_ack(va_space, params->uuid);
-}
-
 static NV_STATUS uvm_debugfs_api_ctrl_cmd_operate_gr_channel_group(UVM_CTRL_CMD_OPERATE_CHANNEL_GROUP_PARAMS *params, uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id) {
     uvm_gpu_va_space_t *gpu_va_space;
     uvm_user_channel_group_t *user_channel_group;
@@ -1262,7 +1252,6 @@ static long uvm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_WAIT_NOTICE,                    uvm_api_wait_notice);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_REGISTER_UMFD,                   uvm_api_register_umfd);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_UNREGISTER_UMFD,                 uvm_api_unregister_umfd);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_RECLAIM_ACK,                     uvm_api_reclaim_ack);
     }
 
     // Try the test ioctls if none of the above matched

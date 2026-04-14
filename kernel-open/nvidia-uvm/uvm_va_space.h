@@ -157,23 +157,13 @@ struct uvm_gpu_cgroup_struct
     size_t registered_count;
 };
 
-// Per-GPU eviction state within the per-process notification struct.
-// Advisory only — the kernel never blocks waiting for userspace to ack.
-struct uvm_gvm_gpu_eviction_struct
+// Per-GPU notification state: a single pending notice with the new
+// limit_high and the current memory usage at the time it was sent.
+struct uvm_gvm_gpu_notice_struct
 {
-    bool                has_notice;      // unread notice waiting (set by send, cleared by wait_notice)
-    bool                notice_active;   // notice cycle in progress (set by send, cleared by reclaim_ack)
-    NvU64               target_memory;   // target physical memory usage (bytes)
-    NvU64               current_memory;  // current total memory, physical + swap (bytes)
-    spinlock_t          lock;
-};
-
-// Per-GPU reallocation state. Fire-and-forget — kernel doesn't block.
-struct uvm_gvm_gpu_realloc_struct
-{
-    bool                has_notice;
-    NvU64               target_memory;  // new limit_low (what process can grow to)
-    NvU64               current_memory;
+    bool                has_notice;      // unread notice (set by send, cleared by wait)
+    NvU64               limit_memory;    // new memory.limit.high (bytes)
+    NvU64               current_memory;  // memory.current at send time (bytes)
     spinlock_t          lock;
 };
 
@@ -184,21 +174,12 @@ struct uvm_gvm_notif_struct
     // Woken when any per-GPU notice flag is set.
     wait_queue_head_t notice_wait_queue;
 
-    // Whether a umfd handler is registered for cooperative reclaim.
+    // Whether a notification handler is registered.
     bool umfd_registered;
 
-    // Per-GPU eviction state. When a process exceeds its limit_high
-    // during allocation (page fault), the kernel sends an advisory
-    // notification via UVM_WAIT_NOTICE if umfd is registered and
-    // current > limit_low, then proceeds to force-evict without
-    // waiting. Userspace can react asynchronously (e.g., shrink batch
-    // size) but the kernel never blocks on it.
-    struct uvm_gvm_gpu_eviction_struct eviction[UVM_ID_MAX_GPUS];
-
-    // Per-GPU reallocation state. When scheduler raises memory.limit.low
-    // above current usage, kernel sends a reallocation notice so the
-    // process can expand (e.g., increase batch size). Non-blocking.
-    struct uvm_gvm_gpu_realloc_struct realloc[UVM_ID_MAX_GPUS];
+    // Per-GPU notice. Sent whenever memory.limit.high is written via
+    // debugfs. Userspace decides what to do (grow, shrink, or ignore).
+    struct uvm_gvm_gpu_notice_struct notice[UVM_ID_MAX_GPUS];
 };
 
 typedef struct

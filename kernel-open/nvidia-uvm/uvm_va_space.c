@@ -209,11 +209,8 @@ static bool uvm_init_gpu_cgroup(uvm_va_space_t *va_space) {
             init_waitqueue_head(&va_space->gvm_notif->notice_wait_queue);
             va_space->gvm_notif->umfd_registered = false;
             for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
-                spin_lock_init(&va_space->gvm_notif->eviction[i].lock);
-                va_space->gvm_notif->eviction[i].has_notice = false;
-                va_space->gvm_notif->eviction[i].notice_active = false;
-                spin_lock_init(&va_space->gvm_notif->realloc[i].lock);
-                va_space->gvm_notif->realloc[i].has_notice = false;
+                spin_lock_init(&va_space->gvm_notif->notice[i].lock);
+                va_space->gvm_notif->notice[i].has_notice = false;
             }
         }
     }

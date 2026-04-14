@@ -1181,26 +1181,20 @@ typedef struct
     NV_STATUS rmStatus;
 } UVM_UPDATE_EVENT_COUNT_PARAMS;
 
-typedef enum
-{
-    GVM_NOTICE_EVICTION     = 0,
-    GVM_NOTICE_REALLOCATION = 1,
-} gvm_notice_type_t;
-
+// Notification sent whenever memory.limit.high is written via debugfs.
+// Userspace decides whether to grow or shrink based on the values.
+// No type distinction — just "here is the new situation".
 #define UVM_WAIT_NOTICE                                               UVM_IOCTL_BASE(82)
 typedef struct
 {
     NvProcessorUuid   uuid;            // OUT: GPU UUID
-    gvm_notice_type_t type;            // OUT
-    NvU64 target_memory;               // OUT: target physical memory usage (bytes)
-    NvU64 current_memory;              // OUT: current total memory, physical + swap (bytes)
+    NvU64 limit_memory;                // OUT: new memory.limit.high (bytes)
+    NvU64 current_memory;              // OUT: current memory.current (bytes)
     NV_STATUS rmStatus;                // OUT
 } UVM_WAIT_NOTICE_PARAMS;
 
-// Register a user memory fault descriptor (umfd) handler for cooperative
-// GPU memory reclaim. When registered, the kernel forwards reclaim requests
-// to userspace via UVM_WAIT_NOTICE before force-evicting. The handler thread
-// should poll UVM_WAIT_NOTICE and ack via UVM_RECLAIM_ACK after reclaiming.
+// Register for notifications. When registered, the kernel sends a
+// notice via UVM_WAIT_NOTICE each time memory.limit.high is written.
 #define UVM_REGISTER_UMFD                                             UVM_IOCTL_BASE(83)
 typedef struct
 {
@@ -1213,15 +1207,6 @@ typedef struct
     NV_STATUS rmStatus;                // OUT
 } UVM_UNREGISTER_UMFD_PARAMS;
 
-// Acknowledge an eviction notice. Clears the notice_active flag so the
-// kernel can send future eviction notifications for this GPU.
-// The uuid identifies which GPU's notice cycle is being acknowledged.
-#define UVM_RECLAIM_ACK                                               UVM_IOCTL_BASE(85)
-typedef struct
-{
-    NvProcessorUuid uuid;              // IN: GPU UUID being acknowledged
-    NV_STATUS rmStatus;                // OUT
-} UVM_RECLAIM_ACK_PARAMS;
 
 //
 // Temporary ioctls which should be removed before UVM 8 release

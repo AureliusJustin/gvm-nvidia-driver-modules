@@ -60,37 +60,21 @@ static int gvm_process_memory_limit_high_show(struct seq_file *m, void *data)
     return 0;
 }
 
-// Called from the page fault / allocation path when current > limit_high.
-// If umfd is registered, current > limit_low, and no notice is already
-// pending, fire a one-shot advisory notification so userspace can
-// voluntarily shrink. No waiting — the caller proceeds to force-evict
-// immediately, so the fault-service thread is never blocked.
-void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
-                         NvProcessorUuid uuid)
+// Send a limit-changed notification for a specific GPU.
+// Called from the memory.limit.high write handler.
+static void gvm_send_limit_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
+                                  NvU64 limit_memory, NvU64 current_memory)
 {
-    NvU32 gpu_idx = uvm_id_gpu_index(gpu_id);
-    size_t current_memory;
-    struct uvm_gvm_gpu_eviction_struct *evict;
+    unsigned long flags;
+    struct uvm_gvm_gpu_notice_struct *notice = &va_space->gvm_notif->notice[gpu_idx];
 
-    if (!va_space->gpu_cgroup)
-        return;
-    if (!va_space->gvm_notif->umfd_registered)
-        return;
+    spin_lock_irqsave(&notice->lock, flags);
+    notice->limit_memory = limit_memory;
+    notice->current_memory = current_memory;
+    notice->has_notice = true;
+    spin_unlock_irqrestore(&notice->lock, flags);
 
-    current_memory = (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_current);
-    if (current_memory <= va_space->gpu_cgroup[gpu_idx].memory_limit_low)
-        return;
-
-    evict = &va_space->gvm_notif->eviction[gpu_idx];
-
-    // Only send if no notice cycle is active (avoid flooding userspace).
-    // notice_active stays true from send until userspace calls reclaim_ack.
-    if (!evict->notice_active) {
-        NvU64 cooperative_target = va_space->gpu_cgroup[gpu_idx].memory_limit_low;
-        NvU64 current_total = current_memory
-            + (size_t)atomic64_read(&va_space->gpu_cgroup[gpu_idx].memory_swap_current);
-        gvm_send_eviction_notice(va_space, gpu_idx, uuid, cooperative_target, current_total);
-    }
+    wake_up_interruptible(&va_space->gvm_notif->notice_wait_queue);
 }
 
 // Set memory limit (high) for a specific process and GPU
@@ -122,10 +106,6 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
     if (va_space_count == 0)
         return -ENOENT;
 
-    // All va_spaces for the same PID share gpu_cgroup, so the limit only
-    // needs to be set once.  However, each va_space has its own VA ranges,
-    // so we must call the eviction function on ALL va_spaces to ensure
-    // pages across all CUDA contexts are evicted.
     {
         NvU32 gpu_idx = uvm_id_gpu_index(gpu_debugfs->gpu_id);
         bool limit_set = false;
@@ -136,10 +116,19 @@ static ssize_t gvm_process_memory_limit_high_write(struct file *file, const char
 
             if (!limit_set) {
                 va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_limit_high = limit;
+
+                // Always notify userspace when limit_high is set.
+                if (va_spaces[va_space_index]->gvm_notif &&
+                    va_spaces[va_space_index]->gvm_notif->umfd_registered) {
+                    size_t current_mem = (size_t)atomic64_read(
+                        &va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_current);
+                    gvm_send_limit_notice(va_spaces[va_space_index], gpu_idx,
+                                          limit, current_mem);
+                }
                 limit_set = true;
             }
 
-            // Synchronous force-evict from each va_space
+            // Synchronous force-evict from each va_space if over limit.
             size_t current_mem = (size_t)atomic64_read(
                 &va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_current);
             if (current_mem > limit) {
@@ -415,26 +404,16 @@ static ssize_t gvm_process_memory_limit_low_write(struct file *file, const char 
     if (va_space_count == 0)
         return -ENOENT;
 
-    // All va_spaces for the same PID share gpu_cgroup and gvm_notif.
-    // Set the limit on the first one, then send reallocation notice if needed.
+    // All va_spaces for the same PID share gpu_cgroup.
+    // Just store the value — no notification. limit_low is only used
+    // as a swap-priority hint (TODO: not yet implemented in eviction).
     for (va_space_index = 0; va_space_index < va_space_count; ++va_space_index) {
         if (va_spaces[va_space_index]->gpu_cgroup == NULL)
             continue;
 
         NvU32 gpu_idx = uvm_id_gpu_index(gpu_debugfs->gpu_id);
         va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_limit_low = limit_low;
-
-        // If new limit_low > current usage, notify process it can expand
-        if (va_spaces[va_space_index]->gvm_notif &&
-            va_spaces[va_space_index]->gvm_notif->umfd_registered) {
-            size_t current_mem = (size_t)atomic64_read(
-                &va_spaces[va_space_index]->gpu_cgroup[gpu_idx].memory_current);
-            if (limit_low > current_mem) {
-                gvm_send_reallocation_notice(va_spaces[va_space_index], gpu_idx,
-                                             limit_low, current_mem);
-            }
-        }
-        break;  // shared gpu_cgroup — one operation is sufficient
+        break;  // shared gpu_cgroup — one write is sufficient
     }
 
     _gvm_release_va_spaces(va_spaces, va_space_count);
@@ -977,44 +956,11 @@ NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_s
     return NV_OK;
 }
 
-void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
-                              NvProcessorUuid uuid,
-                              NvU64 target_memory, NvU64 current_memory)
-{
-    unsigned long flags;
-    struct uvm_gvm_gpu_eviction_struct *evict = &va_space->gvm_notif->eviction[gpu_idx];
-
-    spin_lock_irqsave(&evict->lock, flags);
-    evict->target_memory = target_memory;
-    evict->current_memory = current_memory;
-    evict->has_notice = true;
-    evict->notice_active = true;
-    spin_unlock_irqrestore(&evict->lock, flags);
-
-    wake_up_interruptible(&va_space->gvm_notif->notice_wait_queue);
-}
-
-void gvm_send_reallocation_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
-                                  NvU64 target_memory, NvU64 current_memory)
-{
-    unsigned long flags;
-    struct uvm_gvm_gpu_realloc_struct *realloc = &va_space->gvm_notif->realloc[gpu_idx];
-
-    spin_lock_irqsave(&realloc->lock, flags);
-    realloc->target_memory = target_memory;
-    realloc->current_memory = current_memory;
-    realloc->has_notice = true;
-    spin_unlock_irqrestore(&realloc->lock, flags);
-
-    wake_up_interruptible(&va_space->gvm_notif->notice_wait_queue);
-}
-
-// Check if any GPU has a pending notice
 static bool gvm_any_notice_pending(uvm_gvm_notif_t *notif)
 {
     unsigned int i;
     for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
-        if (notif->eviction[i].has_notice || notif->realloc[i].has_notice)
+        if (notif->notice[i].has_notice)
             return true;
     }
     return false;
@@ -1029,42 +975,23 @@ NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *para
 
     ret = wait_event_interruptible(notif->notice_wait_queue,
                                    gvm_any_notice_pending(notif));
-
     if (ret)
         return NV_ERR_SIGNAL_PENDING;
 
-    // Eviction takes priority over reallocation
     for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
-        if (notif->eviction[i].has_notice) {
+        if (notif->notice[i].has_notice) {
             uvm_gpu_t *gpu = uvm_gpu_get(uvm_gpu_id_from_index(i));
 
-            spin_lock_irqsave(&notif->eviction[i].lock, flags);
-            params->type = GVM_NOTICE_EVICTION;
+            spin_lock_irqsave(&notif->notice[i].lock, flags);
             params->uuid = gpu ? gpu->uuid : (NvProcessorUuid){0};
-            params->target_memory = notif->eviction[i].target_memory;
-            params->current_memory = notif->eviction[i].current_memory;
-            notif->eviction[i].has_notice = false;
-            spin_unlock_irqrestore(&notif->eviction[i].lock, flags);
+            params->limit_memory = notif->notice[i].limit_memory;
+            params->current_memory = notif->notice[i].current_memory;
+            notif->notice[i].has_notice = false;
+            spin_unlock_irqrestore(&notif->notice[i].lock, flags);
             return NV_OK;
         }
     }
 
-    for (i = 0; i < UVM_ID_MAX_GPUS; i++) {
-        if (notif->realloc[i].has_notice) {
-            uvm_gpu_t *gpu = uvm_gpu_get(uvm_gpu_id_from_index(i));
-
-            spin_lock_irqsave(&notif->realloc[i].lock, flags);
-            params->type = GVM_NOTICE_REALLOCATION;
-            params->uuid = gpu ? gpu->uuid : (NvProcessorUuid){0};
-            params->target_memory = notif->realloc[i].target_memory;
-            params->current_memory = notif->realloc[i].current_memory;
-            notif->realloc[i].has_notice = false;
-            spin_unlock_irqrestore(&notif->realloc[i].lock, flags);
-            return NV_OK;
-        }
-    }
-
-    // Spurious wakeup — no notice found
     return NV_ERR_INVALID_STATE;
 }
 
@@ -1080,20 +1007,3 @@ NV_STATUS gvm_unregister_umfd(uvm_va_space_t *va_space)
     return NV_OK;
 }
 
-NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space, NvProcessorUuid uuid)
-{
-    uvm_gpu_t *gpu = uvm_gpu_get_by_uuid(&uuid);
-    NvU32 gpu_idx;
-    unsigned long flags;
-
-    if (!gpu)
-        return NV_ERR_INVALID_ARGUMENT;
-
-    gpu_idx = uvm_id_gpu_index(gpu->id);
-
-    spin_lock_irqsave(&va_space->gvm_notif->eviction[gpu_idx].lock, flags);
-    va_space->gvm_notif->eviction[gpu_idx].notice_active = false;
-    spin_unlock_irqrestore(&va_space->gvm_notif->eviction[gpu_idx].lock, flags);
-
-    return NV_OK;
-}

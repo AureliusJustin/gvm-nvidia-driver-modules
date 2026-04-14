@@ -59,24 +59,8 @@ size_t get_gpu_memcg_limit_low(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id);
 
 NV_STATUS gvm_update_event_count(UVM_UPDATE_EVENT_COUNT_PARAMS *params, uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id);
 
-// Allocation-path advisory notification: if umfd is registered and
-// current > limit_low, send a one-shot notice so userspace can shrink
-// voluntarily. Non-blocking — caller proceeds to force-evict immediately.
-void gvm_request_reclaim(uvm_va_space_t *va_space, uvm_gpu_id_t gpu_id,
-                         NvProcessorUuid uuid);
-
-void gvm_send_eviction_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
-                              NvProcessorUuid uuid,
-                              NvU64 target_memory, NvU64 current_memory);
-
-void gvm_send_reallocation_notice(uvm_va_space_t *va_space, NvU32 gpu_idx,
-                                  NvU64 target_memory, NvU64 current_memory);
-
 NV_STATUS gvm_wait_notice(uvm_va_space_t *va_space, UVM_WAIT_NOTICE_PARAMS *params);
-
-// umfd (user memory fd) — cooperative reclaim registration
 NV_STATUS gvm_register_umfd(uvm_va_space_t *va_space);
 NV_STATUS gvm_unregister_umfd(uvm_va_space_t *va_space);
-NV_STATUS gvm_reclaim_ack(uvm_va_space_t *va_space, NvProcessorUuid uuid);
 
 #endif  // _GVM_DEBUGFS_H
