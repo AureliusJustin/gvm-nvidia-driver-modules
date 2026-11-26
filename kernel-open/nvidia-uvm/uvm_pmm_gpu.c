@@ -1368,7 +1368,14 @@ static NV_STATUS find_and_retain_va_block_to_evict(uvm_pmm_gpu_t *pmm, uvm_gpu_c
                    "state %s\n",
                    uvm_pmm_gpu_chunk_state_string(chunk->state));
 
-    if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED) {
+    if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED && !chunk->va_block) {
+        // Repro fix: GVM's victim pick can hand us a root chunk with an
+        // allocated chunk that has no VA block (e.g. mid-alloc/free), which
+        // the stock code dereferenced (NULL Oops). Give up on this root chunk;
+        // evict_root_chunk() unwinds and the caller retries another one.
+        status = NV_ERR_IN_USE;
+    }
+    else if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED) {
         UVM_ASSERT(chunk->va_block);
         evict_data->va_block_to_evict_from = chunk->va_block;
         uvm_va_block_retain(chunk->va_block);
@@ -1414,6 +1421,8 @@ static NV_STATUS evict_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root
         // immediately after finding the first VA block to evict from and NV_OK
         // if no more blocks are left.
         if (status != NV_ERR_MORE_DATA_AVAILABLE) {
+            if (status == NV_ERR_IN_USE)
+                goto error;
             UVM_ASSERT(status == NV_OK);
             break;
         }
