@@ -243,7 +243,7 @@ static void gpu_chunks_used_by_pid_del_empty(struct list_head *list) {
     list_for_each_entry_safe(gpu_chunks_used_by_pid, tmp, list, node) {
         if (list_empty(&gpu_chunks_used_by_pid->gpu_chunks)) {
             list_del(&gpu_chunks_used_by_pid->node);
-            uvm_kvfree(gpu_chunks_used_by_pid);
+            kfree(gpu_chunks_used_by_pid);
         }
     }
 }
@@ -266,7 +266,15 @@ static void gpu_chunks_used_by_pid_move_tail(struct list_head *gpu_chunk_node, s
     uvm_gpu_chunks_used_by_pid_t *gpu_chunks_used_by_pid = gpu_chunks_used_by_pid_find(list, pid);
 
     if (!gpu_chunks_used_by_pid) {
-        gpu_chunks_used_by_pid = uvm_kvmalloc(sizeof(uvm_gpu_chunks_used_by_pid_t));
+        // Repro fix: callers hold pmm->list_lock (a spinlock), so this
+        // allocation must not sleep, and it can fail. On failure the chunk
+        // just leaves the per-pid lists; it stays evictable through
+        // va_block_used_global.
+        gpu_chunks_used_by_pid = kmalloc(sizeof(uvm_gpu_chunks_used_by_pid_t), GFP_ATOMIC | __GFP_NOWARN);
+        if (!gpu_chunks_used_by_pid) {
+            list_del_init(gpu_chunk_node);
+            return;
+        }
         gpu_chunks_used_by_pid->pid = pid;
         INIT_LIST_HEAD(&gpu_chunks_used_by_pid->gpu_chunks);
         list_add(&gpu_chunks_used_by_pid->node, list);
@@ -715,6 +723,13 @@ static void chunk_update_lists_locked(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk
                        root_chunk->chunk.state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED);
             gpu_chunks_used_by_pid_move_tail(&root_chunk->chunk.list, &pmm->root_chunks.va_block_used, get_pid_from_chunk(chunk));
             list_move_tail(&root_chunk->chunk.list_global, &pmm->root_chunks.va_block_used_global);
+        }
+        else {
+            // Repro fix: a root chunk that became free must leave the global
+            // used list too. Otherwise the entry outlives the chunk being
+            // returned to PMA, and pick_root_chunk_to_evict() later "evicts"
+            // memory that RM has handed to someone else.
+            list_del_init(&root_chunk->chunk.list_global);
         }
     }
 
@@ -1602,7 +1617,20 @@ static uvm_gpu_root_chunk_t *pick_root_chunk_to_evict(uvm_pmm_gpu_t *pmm, pid_t 
         // they get mapped.
         if (!chunk) {
             if (pid == 0) {
-                chunk = list_first_chunk_global(&pmm->root_chunks.va_block_used_global);
+                // Repro fix: only hand out entries that are still evictable
+                // user root chunks in use. Drop anything else (e.g. a root
+                // chunk already returned to PMA, or reused as kernel memory
+                // for page tables); evicting it would corrupt memory UVM no
+                // longer owns (Xid 13 "Out Of Range Address", Xid 31
+                // FAULT_PDE) in configs without memory limits.
+                while ((chunk = list_first_chunk_global(&pmm->root_chunks.va_block_used_global))) {
+                    if (uvm_gpu_chunk_is_user(chunk) &&
+                        (chunk->state == UVM_PMM_GPU_CHUNK_STATE_IS_SPLIT ||
+                         chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED) &&
+                        chunk_is_evictable(pmm, chunk))
+                        break;
+                    list_del_init(&chunk->list_global);
+                }
             } else {
                 gpu_chunks_used_by_pid = gpu_chunks_used_by_pid_find(&pmm->root_chunks.va_block_used, pid);
                 if (gpu_chunks_used_by_pid)
@@ -2241,7 +2269,11 @@ void free_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk, free_
                    uvm_pmm_gpu_chunk_state_string(chunk->state),
                    uvm_gpu_name(gpu));
     UVM_ASSERT(list_empty(&chunk->list));
-    UVM_ASSERT(list_empty(&chunk->list_global));
+
+    // Repro fix: this assert is compiled out in release builds, and
+    // free_next_available_root_chunk() used to get here with the chunk still
+    // on va_block_used_global. Never return a chunk to PMA while it is listed.
+    list_del_init(&chunk->list_global);
 
     chunk_unpin(pmm, chunk, UVM_PMM_GPU_CHUNK_STATE_PMA_OWNED);
 
@@ -2634,6 +2666,7 @@ bool free_next_available_root_chunk(uvm_pmm_gpu_t *pmm, uvm_pmm_gpu_memory_type_
 
     if (result != NULL) {
         list_del_init(&result->list);
+        list_del_init(&result->list_global);
         UVM_ASSERT(result->state == UVM_PMM_GPU_CHUNK_STATE_FREE);
         UVM_ASSERT(uvm_gpu_chunk_get_size(result) == UVM_CHUNK_SIZE_MAX);
         UVM_ASSERT(result->type == type);
